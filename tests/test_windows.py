@@ -1,6 +1,6 @@
 """Minimax H3 V2V Temporal Window & Spatial Tiles against ComfyUI's real H3 conditioning, model and samplers (CPU, tiny random DiT).
 
-    python custom_nodes/ComfyUI-MiniMaxH3-TemporalWindow-SpatialTiles/tests/test_windows.py   (from the ComfyUI root)
+    python custom_nodes/ComfyUI-MiniMaxH3-TemporalWindow-SpatialTiles/tests/test_windows.py [--gpu]   (from the ComfyUI root)
 """
 
 import copy
@@ -14,9 +14,9 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")
 sys.path.insert(0, ROOT)
 import comfy.options
 comfy.options.enable_args_parsing()
-# CPU by default. Set H3_TEST_GPU=1 to run every test on the GPU instead (catches GPU/CPU mix-ups that a
+# CPU by default. Add --gpu to run every test on the GPU instead (catches GPU/CPU mix-ups that a
 # CPU-only run cannot see, like the prefix mask bug fixed in 1.6.1).
-GPU = os.environ.get("H3_TEST_GPU") == "1"
+GPU = "--gpu" in sys.argv[1:]
 sys.argv = [sys.argv[0]] + ([] if GPU else ["--cpu"])
 import comfy.cli_args  # noqa: E402
 

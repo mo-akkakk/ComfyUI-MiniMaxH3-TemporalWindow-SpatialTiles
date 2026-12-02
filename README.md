@@ -23,6 +23,8 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 ## What's new
 
+**1.7.1** — no node changes. 1.6.1 and 1.7.0 were held back by the Comfy Registry's automatic scan, so ComfyUI-Manager did not list them; 1.7.1 is the same as 1.7.0 and installs normally. (The test script's GPU switch is now `--gpu` instead of an environment variable.)
+
 **1.7.0** — new node: **Minimax H3 Reference to Video HiRes**
 - The native Reference to Video node gives the model every reference video at about 1 MP (768 short edge), whatever your output size. The HiRes node is the same node with one extra setting, **`ref_video_size`**: `native` (default) = exactly the native node; **`match`** = at outputs above ~1 MP, the reference video reaches the model at your generation size (e.g. 1920x1088 instead of 1344x768). In a first 1920x1080 test it followed the input clearly more closely (edge match 0.58 vs 0.50, about 9% sharper, no offset). See [Reference to Video HiRes node](#reference-to-video-hires-node).
 
