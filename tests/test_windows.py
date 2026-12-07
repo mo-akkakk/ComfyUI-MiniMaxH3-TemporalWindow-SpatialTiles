@@ -534,6 +534,16 @@ class GenClip:
         return [[torch.randn(1, n, TEXT_DIM, generator=g), {"minimax_token_tags": torch.ones(1, n, dtype=torch.long)}]]
 
 
+def new_froms(windows):
+    """Second where each window's new frames start (after the frames earlier windows already made)."""
+    out, done = [], 0
+    for t0, tn in windows:
+        f0 = hw.frames_for_tokens(t0)
+        out.append(max(f0, hw.frames_for_tokens(done)) / 24)
+        done = max(done, t0 + tn)
+    return out
+
+
 def test_schedule_parsing():
     e = hw.parse_schedule("0s: a man walks in\n6s: he sits down\nslowly\n# note\n[12.5s-15s] he stands up")
     ok = e == [(0.0, None, "a man walks in"), (6.0, None, "he sits down\nslowly"), (12.5, 15.0, "he stands up")]
@@ -543,10 +553,14 @@ def test_schedule_parsing():
     ok &= hw.window_timeline(e, 12.0, 17.2) == ["[0s-0.5s] he sits down\nslowly", "[0.5s-3s] he stands up"]
     # every action inside the window is listed, even one starting near its end
     ok &= hw.window_timeline(e, 0.0, 6.5) == ["[0s-6s] a man walks in", "[6s-6.5s] he sits down\nslowly"]
+    # actions that started before the window's new frames were already done: left out
+    ok &= hw.window_timeline(e, 4.0, 9.2, new_from=5.5) == ["[2s-5.2s] he sits down\nslowly"]
+    ok &= hw.window_timeline(e, 4.0, 9.2, new_from=6.5) == []
+    ok &= hw.window_timeline(e, 12.0, 17.2, new_from=12.0) == ["[0s-0.5s] he sits down\nslowly", "[0.5s-3s] he stands up"]
     scene, tl = hw.split_timeline("Snowy street look.\n\nTimeline:\n[0s-1s] walks\n[1s-2.5s] stops\n\nAudio: wind.")
     ok &= scene == "Snowy street look.\n\nAudio: wind." and tl == [(0.0, 1.0, "walks"), (1.0, 2.5, "stops")]
     check("prompt schedule: '6s:' and '[6s-10s]' lines, re-timed per window, every action inside a window listed; "
-          "a Timeline in the prompt is found", ok)
+          "actions already started before a window's new frames left out; a Timeline in the prompt is found", ok)
 
 
 def test_long_generation(model):
@@ -566,17 +580,21 @@ def test_long_generation(model):
         enc = log[n0:]
         total = hw.frames_for_tokens(lat_t)
         ok = len(windows) >= 3 and len(enc) == len(windows) and bool(torch.isfinite(out[0]).all())
+        nf = new_froms(windows)
+        told = []
         for k, (t0, tn) in enumerate(windows):
             f0, f1 = hw.frames_for_tokens(t0), hw.frames_for_tokens(t0 + tn)
             text, imgs, _ = enc[k]
-            want = hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24), True)
-            ok &= text == want and text.startswith("A snowy street at dusk.\n\nTimeline:\n[0s-") and text.endswith("One continuous shot, no cuts.")
+            want = hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24, nf[k]), True)
+            ok &= text == want and text.startswith("A snowy street at dusk.") and text.endswith("One continuous shot, no cuts.")
+            told += [a for a in ("walks in", "sits down", "looks out") if a in text]
             if policy == "own_window":
                 want_imgs = [v for v, fi in ((0.2, 0), (0.8, total - 1)) if f0 <= fi < f1]
             else:
                 want_imgs = [0.2, 0.8]
             ok &= [round(float(im.mean()), 1) for im in imgs] == want_imgs
-        check("long generation ({}): {} windows each get the scene + their own re-timed timeline; first/last images {}".format(
+        ok &= sorted(told) == ["looks out", "sits down", "walks in"]  # every action told once, to one window
+        check("long generation ({}): {} windows each get the scene + the actions still to come, each action told once; first/last images {}".format(
             policy, len(windows), "only in their own window" if policy == "own_window" else "in every window"), bool(ok))
         if policy == "own_window":
             print("    e.g. window 2 prompt:", repr(enc[1][0]))
@@ -590,7 +608,8 @@ def test_long_generation(model):
     windows = hw.plan_windows(lat["samples"].unbind()[0].shape[2], 56, 22)
     ok = len(enc) == len(windows) and len(enc[0][1]) == 1 and all(len(e[1]) == 0 for e in enc[1:])
     f0 = hw.frames_for_tokens(windows[1][0]) / 24
-    ok &= enc[1][0] == "Look: snowy dusk.\n\nTimeline:\n" + "\n".join(hw.window_timeline(hw.split_timeline(prompt)[1], f0, f0 + 56 / 24))
+    lines = hw.window_timeline(hw.split_timeline(prompt)[1], f0, f0 + 56 / 24, new_froms(windows)[1])
+    ok &= enc[1][0] == hw.window_prompt("Look: snowy dusk.", lines, False)
     check("long generation without a schedule: a Timeline in the prompt is re-timed per window; the first image only in window 1", ok)
     log = []
     m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule="", continuous_shot=False, window_frames=56, short_final_window=False, min_final_window_frames=22, carry_mode="carry_frames", carry_prefix_frames=22, overlap_frames=22, first_last_images="own_window", clip=GenClip(log)).result
@@ -831,7 +850,7 @@ def test_long_generation_prefix(model):
     for k, (t0, tn) in enumerate(windows):
         p = pieces[k]
         f0, f1 = hw.frames_for_tokens(t0), hw.frames_for_tokens(t0 + tn)
-        ok &= enc[k][0] == hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24), True)
+        ok &= enc[k][0] == hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24, new_froms(windows)[k]), True)
         carry, kfs = kf_seen[-len(windows) + k][1], kf_seen[-len(windows) + k][2]
         ok &= carry is None  # prefix: no guide clip
         # the first image is a guide only in window 1, the last image only in the last window
@@ -943,6 +962,60 @@ def test_until(model):
           == [(40, True, False), (0, False, True)])
 
 
+def test_extend(model):
+    W, H, N = 384, 256, 175
+    clip_frames = torch.rand(100, H, W, 3)
+    audio = {"waveform": torch.rand(1, 2, 32000 * 5), "sample_rate": 32000}
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    lat2, n = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio, FakeAudioVAE()).result
+    v, a = lat2["samples"].unbind()
+    mv, ma = lat2["noise_mask"].unbind()
+    tk, ticks = hw.tokens_for_frames(90), hw.audio_ticks(90)
+    want_v = FakeVAE().encode(clip_frames[:90])
+    want_a = FakeAudioVAE().encode(audio["waveform"][:1].movedim(1, -1))
+    ok = n == 90 and torch.equal(v[:, :, :tk], want_v[:, :, :tk]) and torch.equal(a[..., :ticks], want_a[..., :ticks])
+    ok &= float(mv[:, :, :tk].max()) == 0 and float(mv[:, :, tk:].min()) == 1
+    ok &= float(ma[..., :ticks].max()) == 0 and float(ma[..., ticks:].min()) == 1
+    ok &= hw.frozen_frames(mv) == 90
+    check("Extend Video: a 100-frame clip freezes 90 frames (17k+5) and their audio; mask 0 there, 1 after", bool(ok))
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 3)
+    for name, out in (("SamplerCustomAdvanced", run(model, pos, lat2, sigmas)[0]["samples"].unbind()),
+                      ("KSampler", nodes.common_ksampler(model, 1, 3, 1.0, "euler", "simple", pos, pos, lat2)[0]["samples"].unbind())):
+        ok = torch.allclose(out[0][:, :, :tk].float(), v[:, :, :tk].float(), atol=1e-4)
+        ok &= torch.allclose(out[1][..., :ticks].float(), a[..., :ticks].float(), atol=1e-4)
+        ok &= not torch.allclose(out[0][:, :, tk:].float(), v[:, :, tk:].float()) and bool(torch.isfinite(out[0]).all())
+        check("Extend Video through a plain {} (no windows): the frozen frames and audio come out unchanged, the rest "
+              "is generated".format(name), bool(ok))
+    try:
+        pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), torch.rand(180, H, W, 3)); ok = False
+    except ValueError:
+        ok = True
+    try:
+        pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio); ok = False
+    except ValueError:
+        ok &= True
+    small = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), torch.rand(30, 128, 192, 3)).result
+    ok &= small[1] == 22 and float(small[0]["noise_mask"].unbind()[1].min()) == 1  # resized; no audio -> audio generated
+    check("Extend Video: a clip that fills the latent, or audio without audio_vae, is refused; a smaller clip is resized", ok)
+    # with Long Generation: window 1 starts from the clip, actions before its end are left out, frozen frames kept
+    log = []
+    sched = "0s: walks in\n2s: sits down\n4.5s: looks out\n6s: waves"
+    m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule=sched, continuous_shot=True, window_frames=56, short_final_window=False, min_final_window_frames=22, carry_mode="prefix", carry_prefix_frames=22, overlap_frames=39, first_last_images="own_window", clip=GenClip(log)).result
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), "A snowy street at dusk.", W, H, N).result[:2]
+    lat2, n = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio, FakeAudioVAE()).result
+    n0 = len(log)
+    out = run(m, pos, lat2, comfy.samplers.calculate_sigmas(m.get_model_object("model_sampling"), "simple", 2))[0]["samples"].unbind()
+    v, a = lat2["samples"].unbind()
+    texts = [e[0] for e in log[n0:]]
+    ok = torch.allclose(out[0][:, :, :tk].float(), v[:, :, :tk].float(), atol=1e-4)
+    ok &= torch.allclose(out[1][..., :ticks].float(), a[..., :ticks].float(), atol=1e-4)
+    ok &= not any("walks in" in t or "sits down" in t for t in texts)   # 0 s and 2 s: inside the 3.75 s clip
+    ok &= sum("looks out" in t for t in texts) == 1 and sum("waves" in t for t in texts) == 1
+    check("Extend Video + Long Generation: the clip is kept through the windows, timeline actions inside the clip "
+          "are left out, later ones told once", bool(ok))
+    print("    window prompts:", [t.split("Timeline:")[-1].strip()[:60] for t in texts])
+
+
 def test_ref_hires(model):
     W0, H0, N = 1536, 864, 22
     vid = torch.rand(N, H0, W0, 3)
@@ -1021,5 +1094,6 @@ if __name__ == "__main__":
         test_ref_hires(model)
         test_full_res_plate(model)
         test_long_generation(model)
+        test_extend(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)

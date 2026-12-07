@@ -19,9 +19,13 @@ Long and high-resolution video-to-video for the **open-weights MiniMax H3** in n
 
 Both work in stage 1 (full denoise) and stage 2 (low-denoise refine).
 
-The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
+The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Extend Video** (continue an existing clip from its last frames, the clip kept as it is, see [Extend Video node](#extend-video-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
 
 ## What's new
+
+**1.8.0**
+- New node: **Minimax H3 Extend Video (prefix) (mo-akkakk)** — extend an existing clip. The clip and its audio are put into the start of the latent as frozen frames, kept exactly as they are (not regenerated), and the rest of the video continues from them. Works with any sampler and with Long Generation. See [Extend Video node](#extend-video-node).
+- Long Generation: a window's timeline now lists only the actions still to come. An action (or spoken line) that started before the window's new frames was already done by an earlier window, and is left out — before, it was listed again, so each window repeated it (the same sentence said two or three times). See [Writing the prompt](#writing-the-prompt).
 
 **1.7.1** — no node changes. 1.6.1 and 1.7.0 were held back by the Comfy Registry's automatic scan, so ComfyUI-Manager did not list them; 1.7.1 is the same as 1.7.0 and installs normally. (The test script's GPU switch is now `--gpu` instead of an environment variable.)
 
@@ -263,6 +267,24 @@ Each connected guide also shows an `until_step` (and each audio an `audio_until_
 - It runs the native node underneath, so ComfyUI's own updates to Reference to Video reach it automatically.
 - H3's reference pipeline normally uses ~1 MP reference videos, so larger ones are new ground: compare `native` and `match` on your shots.
 
+## Extend Video node
+
+**Minimax H3 Extend Video (prefix) (mo-akkakk)** continues an existing clip. The clip (and its audio) is encoded into the start of the latent as **frozen frames**: the noise mask is 0 there, so the sampler keeps them exactly as they are, and the rest of the video is generated to continue from the clip's last frames, picture and sound. It is the same prefix hand-off the windows use, starting from your own footage. (A guide is different: guide frames are only shown to the model, and the frames at that spot are still generated.)
+
+### Wiring
+
+```
+MiniMax H3 Image to Video (no first_frame) --latent--> Minimax H3 Extend Video --latent--> KSampler / SamplerCustomAdvanced
+Load Video --frames--> video,   --audio--> audio  (+ vae, audio_vae)
+```
+
+- **Length:** set it on Image to Video (or Reference to Video) to the clip plus the extension, e.g. a 5 s clip + 10 s more = 365 frames. Leave Image to Video's first_frame empty: the clip is the start.
+- **Frames used:** the clip is trimmed to H3's 17k+5 grid, so a 100-frame clip freezes 90. The `frozen_frames` output gives the count, which is also the first generated frame. The clip is resized to the latent's size if needed.
+- **Audio:** connect the clip's audio and the audio_vae to keep its sound; without it, audio is generated for the whole video.
+- **With Long Generation:** put the node between Image to Video and the sampler as usual. Window 1 starts from the clip, and timeline actions that start before the clip ends are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip).
+
+**Use your original footage for the clip part.** The frozen frames go through the VAE once (encoded, then decoded with the rest), so they come back very slightly softer than your original — like re-saving a JPEG. In the edit, use your original clip up to `frozen_frames` and the generated video from there: the cut lines up in timing and motion.
+
 ## Long Generation node (text / image to video)
 
 **Minimax H3 Long Generation (mo-akkakk)** makes long videos from text, a first frame, or first and last frames — no reference video needed. Like the V2V node, it samples overlapping windows one after another, and each window continues from the previous window's finished frames, so the picture stays sharp and the character stays the same. What it adds is a **timeline**: each window is told only its own part of the story, so the story moves on instead of restarting every window.
@@ -296,23 +318,23 @@ A cinematic medium shot of a young man with short dark hair, round glasses and a
 15s: he pushes open the bakery door and steps inside
 ```
 
-Each window then gets the scene plus the part of the timeline it covers, re-timed so the window starts at 0 s — the way MiniMax's own templates write prompts. For example, a window covering 7.1–12.2 s gets:
+Each window then gets the scene plus the actions that are still to come in it, re-timed so the window starts at 0 s — the way MiniMax's own templates write prompts. An action that started before the window's new frames (in an earlier window, or in the carried frames) is left out: it has already been done, so the window does not do it — or say the line — a second time. For example, with the default 124-frame windows and a 39-frame prefix, the window covering 7.1–12.2 s makes new frames from 8.7 s. "he slows down and stops" (from 5 s) is already done, so it gets:
 ```
 <the scene>
 
 Timeline:
-[0s-2.9s] he slows down and stops in front of the bakery window
 [2.9s-5.2s] he smiles and points at a cake behind the glass
 
 One continuous shot, no cuts.
 ```
-The console prints every window's prompt, so you can check what each one received.
+A window with nothing new to start gets the scene alone and simply continues what the carried frames show. The console prints every window's prompt, so you can check what each one received.
 
 You can also write the timeline H3's own way, `[5s-10s] he stops at the bakery window`, either in `prompt_schedule` or as a `Timeline:` block inside the conditioning prompt — with `prompt_schedule` left empty, a timeline in the prompt is re-timed per window automatically.
 
 **Rules of thumb:**
 - **The scene says *where* everything is; the timeline says *when* things happen.** Put every place and object the story needs into the scene (the bakery, the door…). If an action needs something that is not in the shot yet, H3 tends to cut to it.
 - **Describe the character the same way throughout** — the scene does that for you, so keep identity details out of the timeline.
+- **Dialogue:** one short sentence per line, with a line after it for what he does while silent (`9s: he keeps walking silently`). A spoken line is given to one window only — the one that starts it — so keep each sentence shorter than a window's new frames (window_frames minus the prefix: 85 frames = 3.5 s with the defaults), or use longer windows.
 - **One small action per line**, each continuing from the previous one. Give each action a few seconds. H3 sees the next action coming and may start it a little early — if it does, space the times further apart.
 - **Reference to Video works too:** put the tags in the scene (`<Picture 1> is the man, <Picture 2> is the bakery`), and use them in the timeline if you like. Pictures and reference audio are shown to every window. For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
 
@@ -366,7 +388,7 @@ Run this from the ComfyUI root. The tests run ComfyUI's real H3 conditioning, mo
 - each tile's plate crop lands exactly on the tile, and is a plain slice when plate and output are the same size;
 - with `plate`, every tile's reference is encoded from its exact crop of the plate, and `plate_scale` sizes it;
 - with `tile_carry` = `sync`, a window is one sampling run over the whole frame: every model call is split into the tiles (each with its own crop of the references, frame guides and prompt) and the tiles' predictions are feather-blended after every step, so they converge on one picture; with `own_tile`/`blended` each tile is sampled on its own and continues from its own (or the blended) frames; the soundtrack comes from the first tile (or the input);
-- Long Generation: the timeline is parsed and re-timed per window, each window's prompt is the scene plus its own part of the timeline, and first/last images go only to their own window.
+- Long Generation: the timeline is parsed and re-timed per window, each window's prompt is the scene plus the actions still to come in it (actions already started are left out), and first/last images go only to their own window.
 
 ## Limits
 

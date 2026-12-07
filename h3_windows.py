@@ -55,6 +55,28 @@ def audio_ticks(frames):
     return round(frames * FRAME_RESCALE)
 
 
+def frozen_frames(mask_v):
+    """Frames at the start of the video whose latent tokens are all frozen (noise mask 0), e.g. a clip put there
+    by Minimax H3 Extend Video. mask_v: the video noise mask [B, C, T, H, W]."""
+    t = 0
+    while t < mask_v.shape[2] and float(mask_v[:, :, t].max()) == 0.0:
+        t += 1
+    return frames_for_tokens(t)
+
+
+def memory_note():
+    """GPU memory after a window, for the log: a run that slows down window after window shows here."""
+    try:
+        if not torch.cuda.is_available():
+            return ""
+        dev = comfy.model_management.get_torch_device()
+        free = comfy.model_management.get_free_memory(dev) / 2 ** 30
+        return "; GPU memory: {:.1f} GB allocated, {:.1f} GB reserved, {:.1f} GB free".format(
+            torch.cuda.memory_allocated(dev) / 2 ** 30, torch.cuda.memory_reserved(dev) / 2 ** 30, free)
+    except Exception:
+        return ""
+
+
 def plan_windows(latent_t, window_frames, overlap_frames, min_final_frames=0):
     """[(start, length)] in latent tokens, clip-aligned.
 
@@ -490,13 +512,18 @@ def fmt_s(x):
     return ("%.1f" % x).rstrip("0").rstrip(".") + "s"
 
 
-def window_timeline(entries, ws, we):
+def window_timeline(entries, ws, we, new_from=None):
     """Timeline lines for a window [ws, we) seconds, in the window's own time (it starts at 0 s).
     Every action that falls inside the window is listed, even one that starts near its end, so H3 sees
-    what is coming and sets it up inside the same shot instead of cutting to it in the next window."""
+    what is coming and sets it up inside the same shot instead of cutting to it in the next window.
+    new_from: second where the window's new frames start (after the carried frames). An action that starts
+    before it was already given to an earlier window, so it is left out: a window is told only what is
+    still to come, and does not do an action (or say a line) a second time."""
     lines = []
     for i, (s, e, text) in enumerate(entries):
         start = 0.0 if i == 0 else s
+        if new_from is not None and new_from > ws + 1e-6 and start < new_from - 1e-6:
+            continue
         end = e if e is not None else (entries[i + 1][0] if i + 1 < len(entries) else float("inf"))
         a, b = max(start, ws), min(end, we)
         if b - a > 0.05:
@@ -550,7 +577,7 @@ class WindowsWrapper:
         self.tile_sync = tile_carry == "sync"  # tiles take every sampling step together, overlaps averaged each step
         self.warned = set()
 
-    def generation_state(self, windows, conds, latent_t):
+    def generation_state(self, windows, conds, latent_t, frozen=0):
         """Long Generation node: each window's prompt is the scene plus a timeline in the window's own time
         (H3's native prompt format), and Image to Video's first/last images only in their own window."""
         sources = [c[TEXT_SOURCE] for lst in conds.values() for c in lst if c.get(TEXT_SOURCE) is not None]
@@ -559,6 +586,17 @@ class WindowsWrapper:
                             "into Image to Video or Reference to Video; every window uses the full prompt.")
         total = frames_for_tokens(latent_t)
         cache = {}
+        # where each window's new frames start: windows run one after another, and everything before that frame
+        # was made (and its actions told) by earlier windows
+        new_at, done = {}, 0
+        for t0, tn in windows:
+            f0 = frames_for_tokens(t0)
+            # frames frozen at the start of the latent (Extend Video) are already made too
+            new_at[f0] = max(f0, frozen, frames_for_tokens(done) if self.carry_overlap else 0)
+            done = max(done, t0 + tn)
+        if frozen:
+            logging.info("MiniMax H3 Long Generation: frames 0-{} are frozen (Extend Video); actions starting before "
+                         "{:.2f} s are left out of the timeline.".format(frozen - 1, frozen / FPS))
 
         def compose(prompt, f0, frames):
             key = (prompt, f0, frames)
@@ -568,7 +606,8 @@ class WindowsWrapper:
                 if not entries:
                     cache[key] = prompt if not self.continuous else window_prompt(prompt.strip(), [], True)
                 else:
-                    cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, (f0 + frames) / FPS), self.continuous)
+                    cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, (f0 + frames) / FPS,
+                                                                          new_at.get(f0, f0) / FPS), self.continuous)
             return cache[key]
 
         for k, (t0, tn) in enumerate(windows):
@@ -697,7 +736,8 @@ class WindowsWrapper:
         out_v = torch.zeros(vshape, dtype=torch.float32)
         out_a = torch.zeros(ashape, dtype=torch.float32)
 
-        gen = self.generation_state(windows, base_conds, latent_t) if self.schedule is not None else None
+        gen = self.generation_state(windows, base_conds, latent_t, frozen_frames(masks[0]) if masks is not None else 0) \
+            if self.schedule is not None else None
 
         # Encode everything up front, before the DiT is loaded, one model at a time: first every plate piece
         # (video VAE), then every prompt (text encoder). Interleaving them made the two big models swap for
@@ -873,9 +913,9 @@ class WindowsWrapper:
                     out_a[..., a0:a0 + ov_a] = out_a[..., a0:a0 + ov_a] * (1 - fade) + win_a[..., :ov_a] * fade
                 out_a[..., a0 + ov_a:a1] = win_a[..., ov_a:]
                 done_t, done_a = max(done_t, t0 + tn), max(done_a, a1)
-                logging.info("MiniMax H3 windows: window {}/{} done (frames {}-{}, {} frames carried in).".format(
+                logging.info("MiniMax H3 windows: window {}/{} done (frames {}-{}, {} frames carried in){}.".format(
                     wi + 1, len(windows), frames_for_tokens(t0), frames_for_tokens(t0 + tn) - 1,
-                    frames_for_tokens(carry_t) if carry_t else 0))
+                    frames_for_tokens(carry_t) if carry_t else 0, memory_note()))
                 if callback is not None:
                     model = guider.model_patcher.model
                     model.latent_shapes = latent_shapes

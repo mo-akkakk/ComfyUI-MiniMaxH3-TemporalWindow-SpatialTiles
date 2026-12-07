@@ -2,6 +2,7 @@ from comfy_api.latest import ComfyExtension, io
 
 import logging
 
+from .h3_extend import freeze_prefix
 from .h3_guides import apply_until, keyframe_counts, tag_new_keyframes
 from .h3_refs import BigVideoVAE, set_video_block_sizes
 from .h3_windows import WindowsWrapper, apply, parse_schedule, recording_clip
@@ -446,10 +447,46 @@ class MiniMaxH3ReferenceToVideoHiRes(io.ComfyNode):
         return io.NodeOutput(cond, latent)
 
 
+class MiniMaxH3ExtendVideo(io.ComfyNode):
+    """Extend a video: the clip (and its audio) is put into the start of the latent as frozen frames, which the
+    sampler keeps exactly as they are; the rest of the video is generated to continue from them."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3ExtendVideo",
+            display_name="Minimax H3 Extend Video (prefix) (mo-akkakk)",
+            category="model/latent/minimax",
+            description="Extend a video. Put between Image to Video (or Reference to Video) and the sampler. The clip "
+                        "is encoded into the start of the latent as frozen frames (noise mask 0), with its audio, so it is "
+                        "kept as it is (not regenerated) and the rest is generated to continue from it. Set the length on "
+                        "Image to Video to the clip plus the extension, and leave its first_frame empty. The clip is "
+                        "trimmed to H3's 17k+5 grid (a 100-frame clip freezes 90): frozen_frames gives the count, the "
+                        "frame where the generated part starts. Works with any sampler, and with Long Generation (window "
+                        "1 starts from the clip; timeline actions before its end are left out).",
+            inputs=[
+                io.Latent.Input("latent", tooltip="The MiniMax H3 latent from Image to Video, Reference to Video or Empty MiniMax H3 AV Latent."),
+                io.Vae.Input("vae", tooltip="The MiniMax H3 video VAE."),
+                io.Image.Input("video", tooltip="The clip to extend (its frames). Resized to the latent's size if needed."),
+                io.Audio.Input("audio", optional=True, tooltip="The clip's audio, frozen with it. Without it, audio is generated for the whole video."),
+                io.Vae.Input("audio_vae", optional=True, tooltip="The MiniMax H3 audio VAE, needed with audio."),
+            ],
+            outputs=[
+                io.Latent.Output(display_name="latent"),
+                io.Int.Output(display_name="frozen_frames", tooltip="Frames kept from the clip; the generated part starts at this frame."),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, latent, vae, video, audio=None, audio_vae=None) -> io.NodeOutput:
+        out, n = freeze_prefix(latent, vae, video, audio, audio_vae)
+        return io.NodeOutput(out, n)
+
+
 class MiniMaxH3WindowExtension(ComfyExtension):
     async def get_node_list(self):
         return [MiniMaxH3TemporalWindow, MiniMaxH3LongGeneration, MiniMaxH3MultiGuide, MiniMaxH3V2V,
-                MiniMaxH3ReferenceToVideoHiRes]
+                MiniMaxH3ReferenceToVideoHiRes, MiniMaxH3ExtendVideo]
 
 
 WEB_DIRECTORY = "./js"  # tile_mode_ui.js: chosen tile_mode's settings only; multi_guide_ui.js: one frame_idx per guide
