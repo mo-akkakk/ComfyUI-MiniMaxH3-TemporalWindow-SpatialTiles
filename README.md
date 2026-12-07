@@ -300,10 +300,12 @@ Route the CLIP through the node — that is how it rewrites each window's prompt
 
 ### Writing the prompt
 
-Split it into two parts:
+A prompt has two parts:
 
 1. **The scene** — in the conditioning node's prompt box (Image to Video or Reference to Video). Everything that is true for the whole video: the look, the character, the places, the camera, the audio. Every window gets it unchanged.
-2. **The timeline** — in the node's `prompt_schedule`: only the actions, each with the second it starts.
+2. **The timeline** — the actions, each with its time. You can write it in either of two places; both give exactly the same result:
+   - **in the node's `prompt_schedule`** (shown below), or
+   - **in the same prompt box as the scene, with `prompt_schedule` left empty** — see [Timeline in the prompt box](#timeline-in-the-prompt-box-no-prompt_schedule).
 
 **Scene** (Image to Video prompt):
 ```
@@ -329,7 +331,21 @@ One continuous shot, no cuts.
 ```
 A window with nothing new to start gets the scene alone and simply continues what the carried frames show. The console prints every window's prompt, so you can check what each one received.
 
-You can also write the timeline H3's own way, `[5s-10s] he stops at the bakery window`, either in `prompt_schedule` or as a `Timeline:` block inside the conditioning prompt — with `prompt_schedule` left empty, a timeline in the prompt is re-timed per window automatically.
+#### Timeline in the prompt box (no prompt_schedule)
+
+You do not need `prompt_schedule` at all. Leave it empty and write the whole prompt — scene and timeline — in the Reference to Video (or Image to Video / first-last) prompt box, with every timed line as a `[start-end]` range. The node finds those lines, splits them across the windows and re-times them exactly as it does a schedule (each window gets the scene plus its own lines; a line goes to one window only):
+```
+<Picture 1> is the man, shown in a character sheet. <Picture 2> is the environment he walks through.
+A cinematic full-body shot of the man from <Picture 1> walking slowly toward the camera through <Picture 2>. He holds a wooden pipe.
+
+[0s-3s] he walks silently toward the camera and draws on the pipe
+[3.5s-7.5s] he says in a deep, calm voice: "A man in a hurry walks past most of his own life."
+[7.5s-10s] he walks on silently
+```
+- Only `[start-end]` lines are timeline lines here. The short form `5s: text` works in `prompt_schedule` only — in the prompt box it is read as ordinary scene text. A `Timeline:` heading is optional.
+- The CLIP must still be routed through the Long Generation node (that is how it rewrites each window's prompt). Without it, every window gets the whole prompt with all its times.
+- If both are filled in, `prompt_schedule` wins and the timed lines in the prompt box are ignored.
+- **Cover the whole length.** End the last line at the end of the video (or set the length to where your timeline ends): a stretch with no line has no instruction, and with dialogue in the shot the model tends to fill it with mumbled speech.
 
 **Rules of thumb:**
 - **The scene says *where* everything is; the timeline says *when* things happen.** Put every place and object the story needs into the scene (the bakery, the door…). If an action needs something that is not in the shot yet, H3 tends to cut to it.
@@ -342,7 +358,7 @@ You can also write the timeline H3's own way, `[5s-10s] he stops at the bakery w
 
 | Setting | What it does |
 |---|---|
-| `prompt_schedule` | The timeline, one action per line: `5s: text` or `[5s-10s] text`. Empty = a `Timeline:` in the conditioning prompt is used; with none, every window uses the prompt as it is. |
+| `prompt_schedule` | Optional. The timeline, one action per line: `5s: text` or `[5s-10s] text`. Empty = the `[start-end]` lines in the conditioning prompt are used as the timeline (see [Timeline in the prompt box](#timeline-in-the-prompt-box-no-prompt_schedule)); with none, every window uses the prompt as it is. |
 | `continuous_shot` | On (default): adds "One continuous shot, no cuts." to every window's prompt, so H3 continues the carried frames instead of cutting when the action changes. Turn off if you want cuts. |
 | `window_frames` | Frames per window (17k+5), including the carried frames. 124 = 5.2 s. |
 | `short_final_window` / `min_final_window_frames` | As in the V2V node. |
