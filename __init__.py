@@ -2,7 +2,7 @@ from comfy_api.latest import ComfyExtension, io
 
 import logging
 
-from .h3_extend import freeze_prefix
+from .h3_extend import POSITIONS, freeze_clip
 from .h3_guides import apply_until, keyframe_counts, tag_new_keyframes
 from .h3_refs import BigVideoVAE, set_video_block_sizes
 from .h3_windows import WindowsWrapper, apply, parse_schedule, recording_clip
@@ -457,30 +457,38 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
             node_id="MiniMaxH3ExtendVideo",
             display_name="Minimax H3 Extend Video (prefix) (mo-akkakk)",
             category="model/latent/minimax",
-            description="Extend a video. Put between Image to Video (or Reference to Video) and the sampler. The clip "
-                        "is encoded into the start of the latent as frozen frames (noise mask 0), with its audio, so it is "
-                        "kept as it is (not regenerated) and the rest is generated to continue from it. Set the length on "
-                        "Image to Video to the clip plus the extension, and leave its first_frame empty. The clip is "
-                        "trimmed to H3's 17k+5 grid (a 100-frame clip freezes 90): frozen_frames gives the count, the "
-                        "frame where the generated part starts. Works with any sampler, and with Long Generation (window "
-                        "1 starts from the clip; timeline actions before its end are left out).",
+            description="Extend a video, after it, before it, or both. Put between Image to Video (or Reference to "
+                        "Video) and the sampler. The clip is encoded into the latent as frozen frames (noise mask 0), with "
+                        "its audio: at the start (extend after), at the end (extend before), or at a custom frame_idx (0, "
+                        "17, 34...). It is kept as it is (not regenerated) and the rest is generated around it. Set the "
+                        "length on Image to Video to the clip plus the extension, and leave its first_frame empty. Use a "
+                        "clip of 17k+5 frames (39, 56, 73...) for an exact fit; a longer one is trimmed on its far side and "
+                        "the seam side is kept. frozen_frames and clip_start say exactly where it is. Works with any sampler.",
             inputs=[
                 io.Latent.Input("latent", tooltip="The MiniMax H3 latent from Image to Video, Reference to Video or Empty MiniMax H3 AV Latent."),
                 io.Vae.Input("vae", tooltip="The MiniMax H3 video VAE."),
                 io.Image.Input("video", tooltip="The clip to extend (its frames). Resized to the latent's size if needed."),
                 io.Audio.Input("audio", optional=True, tooltip="The clip's audio, frozen with it. Without it, audio is generated for the whole video."),
                 io.Vae.Input("audio_vae", optional=True, tooltip="The MiniMax H3 audio VAE, needed with audio."),
+                io.Combo.Input("position", options=list(POSITIONS), default=POSITIONS[0],
+                               tooltip="Where the clip goes. start: at the start, the rest is generated after it. end: at the "
+                                       "end, the rest is generated before it (a lead-in that arrives at your clip). custom: "
+                                       "the clip starts at frame_idx, with new frames before and after."),
+                io.Int.Input("frame_idx", default=0, min=0, max=100000, step=17,
+                             tooltip="position = custom: the frame where the clip starts. Clips start on H3's 17-frame "
+                                     "blocks, so it steps 0, 17, 34, 51..."),
             ],
             outputs=[
                 io.Latent.Output(display_name="latent"),
-                io.Int.Output(display_name="frozen_frames", tooltip="Frames kept from the clip; the generated part starts at this frame."),
+                io.Int.Output(display_name="frozen_frames", tooltip="Frames kept from the clip (its length on H3's 17k+5 grid)."),
+                io.Int.Output(display_name="clip_start", tooltip="The frame where the clip starts in the result. Your original clip covers clip_start to clip_start + frozen_frames - 1; everything else is generated."),
             ],
         )
 
     @classmethod
-    def execute(cls, latent, vae, video, audio=None, audio_vae=None) -> io.NodeOutput:
-        out, n = freeze_prefix(latent, vae, video, audio, audio_vae)
-        return io.NodeOutput(out, n)
+    def execute(cls, latent, vae, video, audio=None, audio_vae=None, position=POSITIONS[0], frame_idx=0) -> io.NodeOutput:
+        out, n, start = freeze_clip(latent, vae, video, audio, audio_vae, position, frame_idx)
+        return io.NodeOutput(out, n, start)
 
 
 class MiniMaxH3WindowExtension(ComfyExtension):

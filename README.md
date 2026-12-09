@@ -19,9 +19,13 @@ Long and high-resolution video-to-video for the **open-weights MiniMax H3** in n
 
 Both work in stage 1 (full denoise) and stage 2 (low-denoise refine).
 
-The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Extend Video** (continue an existing clip from its last frames, the clip kept as it is, see [Extend Video node](#extend-video-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
+The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Extend Video** (extend an existing clip after it, before it or both, the clip kept as it is, see [Extend Video node](#extend-video-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
 
 ## What's new
+
+**1.9.0**
+- Extend Video: new `position` setting — `start (extend after)` (as before, the default), `end (extend before)`, or `custom` with a `frame_idx` that steps in 17s (0, 17, 34…) for a clip with new frames on both sides. New `clip_start` output: the frame where the clip starts. A clip that is not 17k+5 frames now keeps its seam side (the side that meets the generated part). Saved workflows keep working. See [Extend Video node](#extend-video-node).
+- Fix: a clip shorter than 5 frames no longer stops the node with an error.
 
 **1.8.0**
 - New node: **Minimax H3 Extend Video (prefix) (mo-akkakk)** — extend an existing clip. The clip and its audio are put into the start of the latent as frozen frames, kept exactly as they are (not regenerated), and the rest of the video continues from them. Works with any sampler and with Long Generation. See [Extend Video node](#extend-video-node).
@@ -269,7 +273,7 @@ Each connected guide also shows an `until_step` (and each audio an `audio_until_
 
 ## Extend Video node
 
-**Minimax H3 Extend Video (prefix) (mo-akkakk)** continues an existing clip. The clip (and its audio) is encoded into the start of the latent as **frozen frames**: the noise mask is 0 there, so the sampler keeps them exactly as they are, and the rest of the video is generated to continue from the clip's last frames, picture and sound. It is the same prefix hand-off the windows use, starting from your own footage. (A guide is different: guide frames are only shown to the model, and the frames at that spot are still generated.)
+**Minimax H3 Extend Video (prefix) (mo-akkakk)** extends an existing clip — after it, before it, or on both sides. The clip (and its audio) is encoded into the latent as **frozen frames**: the noise mask is 0 there, so the sampler keeps them exactly as they are, and the rest of the video is generated around them, picture and sound. (A guide is different: guide frames are only shown to the model, and the frames at that spot are still generated.)
 
 ### Wiring
 
@@ -278,12 +282,23 @@ MiniMax H3 Image to Video (no first_frame) --latent--> Minimax H3 Extend Video -
 Load Video --frames--> video,   --audio--> audio  (+ vae, audio_vae)
 ```
 
-- **Length:** set it on Image to Video (or Reference to Video) to the clip plus the extension, e.g. a 5 s clip + 10 s more = 365 frames. Leave Image to Video's first_frame empty: the clip is the start.
-- **Frames used:** the clip is trimmed to H3's 17k+5 grid, so a 100-frame clip freezes 90. The `frozen_frames` output gives the count, which is also the first generated frame. The clip is resized to the latent's size if needed.
-- **Audio:** connect the clip's audio and the audio_vae to keep its sound; without it, audio is generated for the whole video.
-- **With Long Generation:** put the node between Image to Video and the sampler as usual. Window 1 starts from the clip, and timeline actions that start before the clip ends are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip).
+- **Length:** set it on Image to Video (or Reference to Video) to the clip plus the extension, e.g. a 5 s clip + 10 s more = 365 frames. Leave Image to Video's first_frame empty.
+- **`position` — where the clip goes:**
 
-**Use your original footage for the clip part.** The frozen frames go through the VAE once (encoded, then decoded with the rest), so they come back very slightly softer than your original — like re-saving a JPEG. In the edit, use your original clip up to `frozen_frames` and the generated video from there: the cut lines up in timing and motion.
+| position | Clip | Result |
+|---|---|---|
+| `start (extend after)` (default) | at the start | the rest is generated **after** the clip |
+| `end (extend before)` | at the end | the rest is generated **before** it: a lead-in that arrives at your clip |
+| `custom` | starts at `frame_idx` | new frames **before and after** it |
+
+- **`frame_idx`** (shown with `custom` only): the frame where the clip starts. Clips start on H3's 17-frame blocks, so it steps 0, 17, 34, 51… (a value typed in between is rounded to the nearest one). If the clip would run past the end, the node stops and tells you the latest start that fits.
+- **Lengths vs starts:** lengths are 17k+5 (5, 22, 39, 56…), starts are 17k (0, 17, 34…) — a clip is whole 17-frame blocks plus 5 frames. Image to Video already rounds the total length to 17k+5, so with a 17k+5 clip, `start` and `end` always fit exactly: e.g. a 56-frame clip in a 192-frame video at `end` is frames 136–191.
+- **Frames used:** the model freezes whole latent frames (each one is 4 video frames, made from 17-frame blocks), so a clip that is not 17k+5 is trimmed: a 100-frame clip freezes 90, a 50-frame clip 39. The side that meets the generated part — the seam — is always kept and the far side is dropped: at `start` the clip keeps its **end** (drops its first frames), at `end` or `custom` it keeps its **start** (drops its last frames). Nothing of yours is replaced by generated frames: in the edit, put the dropped frames back from your original (the console says which). Tip: cut the clip to 17k+5 (39, 56, 73…) and nothing is trimmed. The clip is resized to the latent's size if needed.
+- **Outputs:** `frozen_frames` (the clip's length) and `clip_start` (the frame where it starts). Your clip covers `clip_start` to `clip_start + frozen_frames - 1`; everything else is generated.
+- **Audio:** connect the clip's audio and the audio_vae to keep its sound at the same position; without it, audio is generated for the whole video.
+- **With Long Generation:** works, with the clip at the `start`: window 1 starts from the clip, and timeline actions that start before the clip ends are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip). Later windows only see the previous window's frames, not your clip, so they can drift from it; for a single extension, a plain sampler run is the safer choice.
+
+**Use your original footage for the clip part.** The frozen frames go through the VAE once (encoded, then decoded with the rest), so they come back very slightly softer than your original — like re-saving a JPEG. In the edit, use your original clip from `clip_start` for `frozen_frames` frames and the generated video around it: the cuts line up in timing and motion.
 
 ## Long Generation node (text / image to video)
 

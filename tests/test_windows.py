@@ -967,13 +967,13 @@ def test_extend(model):
     clip_frames = torch.rand(100, H, W, 3)
     audio = {"waveform": torch.rand(1, 2, 32000 * 5), "sample_rate": 32000}
     pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
-    lat2, n = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio, FakeAudioVAE()).result
+    lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio, FakeAudioVAE()).result
     v, a = lat2["samples"].unbind()
     mv, ma = lat2["noise_mask"].unbind()
     tk, ticks = hw.tokens_for_frames(90), hw.audio_ticks(90)
-    want_v = FakeVAE().encode(clip_frames[:90])
-    want_a = FakeAudioVAE().encode(audio["waveform"][:1].movedim(1, -1))
-    ok = n == 90 and torch.equal(v[:, :, :tk], want_v[:, :, :tk]) and torch.equal(a[..., :ticks], want_a[..., :ticks])
+    want_v = FakeVAE().encode(clip_frames[10:])   # extended after: the clip keeps its end (the seam), drops 10 at the start
+    want_a = FakeAudioVAE().encode(audio["waveform"][:1].movedim(1, -1))[..., hw.audio_ticks(10):]
+    ok = n == 90 and s0 == 0 and torch.equal(v[:, :, :tk], want_v[:, :, :tk]) and torch.equal(a[..., :ticks], want_a[..., :ticks])
     ok &= float(mv[:, :, :tk].max()) == 0 and float(mv[:, :, tk:].min()) == 1
     ok &= float(ma[..., :ticks].max()) == 0 and float(ma[..., ticks:].min()) == 1
     ok &= hw.frozen_frames(mv) == 90
@@ -995,14 +995,14 @@ def test_extend(model):
     except ValueError:
         ok &= True
     small = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), torch.rand(30, 128, 192, 3)).result
-    ok &= small[1] == 22 and float(small[0]["noise_mask"].unbind()[1].min()) == 1  # resized; no audio -> audio generated
+    ok &= small[1] == 22 and small[2] == 0 and float(small[0]["noise_mask"].unbind()[1].min()) == 1  # resized; no audio -> audio generated
     check("Extend Video: a clip that fills the latent, or audio without audio_vae, is refused; a smaller clip is resized", ok)
     # with Long Generation: window 1 starts from the clip, actions before its end are left out, frozen frames kept
     log = []
     sched = "0s: walks in\n2s: sits down\n4.5s: looks out\n6s: waves"
     m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule=sched, continuous_shot=True, window_frames=56, short_final_window=False, min_final_window_frames=22, carry_mode="prefix", carry_prefix_frames=22, overlap_frames=39, first_last_images="own_window", clip=GenClip(log)).result
     pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), "A snowy street at dusk.", W, H, N).result[:2]
-    lat2, n = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio, FakeAudioVAE()).result
+    lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio, FakeAudioVAE()).result
     n0 = len(log)
     out = run(m, pos, lat2, comfy.samplers.calculate_sigmas(m.get_model_object("model_sampling"), "simple", 2))[0]["samples"].unbind()
     v, a = lat2["samples"].unbind()
@@ -1014,6 +1014,64 @@ def test_extend(model):
     check("Extend Video + Long Generation: the clip is kept through the windows, timeline actions inside the clip "
           "are left out, later ones told once", bool(ok))
     print("    window prompts:", [t.split("Timeline:")[-1].strip()[:60] for t in texts])
+
+
+def test_extend_position(model):
+    """position: the clip at the start, the end (extend before) or a custom frame on the 17-frame grid."""
+    W, H, N = 384, 256, 175                       # 175 frames = 52 latent frames
+    clip_frames = torch.rand(56, H, W, 3)         # 56 = 17*3+5: 17 latent frames
+    audio = {"waveform": torch.rand(1, 2, 32000 * 3), "sample_rate": 32000}
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 3)
+    want_v = FakeVAE().encode(clip_frames)
+    want_a = FakeAudioVAE().encode(audio["waveform"][:1].movedim(1, -1))
+    S, E, C = pack.POSITIONS
+    seen = []
+    for position, frame_idx, start in ((E, 0, 119), (C, 34, 34), (C, 40, 34), (C, 17, 17), (C, 119, 119), (S, 51, 0)):
+        lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, audio, FakeAudioVAE(), position, frame_idx).result
+        v, a = lat2["samples"].unbind()
+        mv, ma = lat2["noise_mask"].unbind()
+        t0, tk = start // 17 * 5, hw.tokens_for_frames(56)
+        a0, a1 = hw.audio_ticks(start), hw.audio_ticks(start + 56)
+        ok = n == 56 and s0 == start and hw.frames_for_tokens(t0) == start and t0 + tk <= v.shape[2]
+        ok &= torch.equal(v[:, :, t0:t0 + tk], want_v[:, :, :tk]) and torch.equal(a[..., a0:a1], want_a[..., :a1 - a0])
+        ok &= float(mv[:, :, t0:t0 + tk].max()) == 0 and float(ma[..., a0:a1].max()) == 0
+        ok &= float(mv.sum()) == mv[0, 0].numel() - tk * mv.shape[-1] * mv.shape[-2]          # mask 1 everywhere else
+        ok &= float(ma.sum()) == ma[0, 0].numel() - (a1 - a0) * ma.shape[-2]
+        if (position, frame_idx) in ((E, 0), (C, 34)):
+            out = run(model, pos, lat2, sigmas)[0]["samples"].unbind()
+            ok &= torch.allclose(out[0][:, :, t0:t0 + tk].float(), v[:, :, t0:t0 + tk].float(), atol=1e-4)
+            ok &= torch.allclose(out[1][..., a0:a1].float(), a[..., a0:a1].float(), atol=1e-4)
+            rest = torch.cat([out[0][:, :, :t0], out[0][:, :, t0 + tk:]], 2).float()
+            rest_in = torch.cat([v[:, :, :t0], v[:, :, t0 + tk:]], 2).float()
+            ok &= not torch.allclose(rest, rest_in) and bool(torch.isfinite(out[0]).all())
+        seen.append((position.split()[0], frame_idx, s0, ok))
+    check("Extend Video position: end puts the clip at the end (extend before), custom starts it at frame_idx (40 "
+          "rounds to 34), start ignores frame_idx; video and audio frozen there, the rest generated around it: {}".format(
+              [(p, f, s) for p, f, s, _ in seen]), all(o for *_, o in seen))
+    try:
+        pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip_frames, None, None, C, 136); ok = False
+    except ValueError as e:
+        ok = "119" in str(e)
+    check("Extend Video position custom: a start that runs past the end is refused, naming the latest start that fits", ok)
+    # a 50-frame clip uses 39 frames (17*2+5), keeping the seam side: its last 39 at the start (extend after),
+    # its first 39 at the end (extend before)
+    clip50 = torch.rand(50, H, W, 3)
+    aud50 = {"waveform": torch.rand(1, 2, 32000 * 50 // 24), "sample_rate": 32000}
+    za50 = FakeAudioVAE().encode(aud50["waveform"][:1].movedim(1, -1))
+    ok = True
+    for position, frames, skip, start in ((E, clip50[:39], 0, 136), (S, clip50[11:], 11, 0)):
+        lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), clip50, aud50, FakeAudioVAE(), position, 0).result
+        v, a = lat2["samples"].unbind()
+        t0, a0, a1 = s0 // 17 * 5, hw.audio_ticks(s0), hw.audio_ticks(s0 + 39)
+        o = hw.audio_ticks(skip)
+        ok &= n == 39 and s0 == start and torch.equal(v[:, :, t0:t0 + 12], FakeVAE().encode(frames)[:, :, :12])
+        ok &= torch.equal(a[..., a0:a1], za50[..., o:o + a1 - a0])
+    check("Extend Video: a 50-frame clip keeps the seam side: its last 39 frames (and their audio) at the start, "
+          "its first 39 at the end", ok)
+    one = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), torch.rand(3, H, W, 3), None, None, E, 0).result
+    ok = one[1] == 1 and one[2] % 17 == 0 and one[2] + 1 <= N
+    check("Extend Video position end: a clip shorter than 5 frames (1 latent frame) lands on the last block start", ok)
 
 
 def test_ref_hires(model):
@@ -1095,5 +1153,6 @@ if __name__ == "__main__":
         test_full_res_plate(model)
         test_long_generation(model)
         test_extend(model)
+        test_extend_position(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)
