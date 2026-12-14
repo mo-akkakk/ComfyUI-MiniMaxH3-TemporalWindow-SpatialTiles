@@ -5,7 +5,7 @@ import logging
 from .h3_extend import POSITIONS, freeze_clip
 from .h3_guides import apply_until, keyframe_counts, tag_new_keyframes
 from .h3_refs import BigVideoVAE, set_video_block_sizes
-from .h3_windows import WindowsWrapper, apply, parse_schedule, recording_clip
+from .h3_windows import WindowsWrapper, apply, audio_ticks, parse_schedule, recording_clip
 
 
 class MiniMaxH3TemporalWindow(io.ComfyNode):
@@ -164,13 +164,32 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                        "first window's prompt and the last image only in the last window's (matches where they are "
                                        "used as frames). all_windows: every window's prompt shows them (can help keep a character's "
                                        "look, but later windows may drift back toward the first frame)."),
+                io.Boolean.Input("skip_tail", default=False,
+                                 tooltip="Drop the last 17 frames of each window (not the last one) before the next window carries on from it. H3's "
+                                         "final frames are slightly softer and its motion winds down there; with this on, the next window "
+                                         "starts 17 frames earlier, carries the good frames before them and makes those 17 again in "
+                                         "its strong middle. Costs about 10% more time on long videos (more windows). No effect with one window."),
+                io.Boolean.Input("keystone", default=False,
+                                 tooltip="carry_mode = prefix: every later window is shown window 1's first frame (made before any "
+                                         "drift) in place of its own first frame, from keystone_step on. The window's real frames are "
+                                         "unchanged; the keystone pulls its colour, light and sharpness back to window 1, against the "
+                                         "slow drift of long videos."),
+                io.Int.Input("keystone_step", default=1, min=0, max=100,
+                             tooltip="keystone: the sampling step (0 = first) from which the keystone is shown. The steps before it "
+                                     "let each window set its own pose first. 1 for 4-8 step LoRAs; about a quarter of the steps "
+                                     "otherwise."),
+                io.Int.Input("audio_fade_frames", default=0, min=0, max=48,
+                             tooltip="carry_mode = prefix: the last frames of the held (carried) audio are partly regenerated, more "
+                                     "toward the join, so the sound hands over smoothly instead of switching at one point. 0 = off; "
+                                     "7 (about 0.3 s) to try if you hear a pop or jump at window joins."),
             ],
             outputs=[io.Model.Output(), io.Clip.Output()],
         )
 
     @classmethod
     def execute(cls, model, prompt_schedule, continuous_shot, window_frames, short_final_window, min_final_window_frames,
-                carry_mode, carry_prefix_frames, overlap_frames, first_last_images="own_window", clip=None) -> io.NodeOutput:
+                carry_mode, carry_prefix_frames, overlap_frames, first_last_images="own_window", skip_tail=False,
+                keystone=False, keystone_step=1, audio_fade_frames=0, clip=None) -> io.NodeOutput:
         if carry_mode == "prefix":
             if carry_prefix_frames >= window_frames:
                 raise ValueError("Minimax H3 Long Generation: carry_prefix_frames ({}) must be less than window_frames ({}), "
@@ -182,7 +201,9 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
         wrapper = WindowsWrapper(window_frames, overlap, True, 0, 0, 0, False,
                                  min_final_window_frames if short_final_window else 0,
                                  schedule=parse_schedule(prompt_schedule), image_policy=first_last_images,
-                                 continuous=continuous_shot, carry_frames=carry, carry_mode=mode)
+                                 continuous=continuous_shot, carry_frames=carry, carry_mode=mode, skip_tail=skip_tail,
+                                 keystone=keystone, keystone_step=keystone_step,
+                                 audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0)
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
 
 
@@ -380,6 +401,11 @@ class MiniMaxH3V2V(io.ComfyNode):
                 io.Boolean.Input("color_match", default=False,
                                  tooltip="Remove a small colour/brightness offset (per-channel median, clamped) between tiles "
                                          "(own_tile/blended) and between a window and the previous one over their overlap."),
+                io.Boolean.Input("skip_tail", default=False,
+                                 tooltip="Drop the last 17 frames of each window (not the last one) before the next window carries on from it. H3's "
+                                         "final frames are slightly softer and its motion winds down there; with this on, the next window "
+                                         "starts 17 frames earlier, carries the good frames before them and makes those 17 again in "
+                                         "its strong middle. Costs about 10% more time on long videos (more windows). No effect with one window."),
             ],
             outputs=[io.Model.Output(), io.Clip.Output()],
         )
@@ -388,7 +414,7 @@ class MiniMaxH3V2V(io.ComfyNode):
     def execute(cls, model, temporal_windows, window_frames, short_final_window, min_final_window_frames, carry_mode,
                 carry_prefix_frames, overlap_frames, spatial_tiles, plate_scale, tile_carry, tile_audio, tile_mode,
                 tile_width, tile_height, tiles_across, tiles_down, tile_overlap, crop_ref_images_per_tile, color_match,
-                clip=None, plate=None, vae=None) -> io.NodeOutput:
+                skip_tail=False, clip=None, plate=None, vae=None) -> io.NodeOutput:
         if carry_mode == "prefix":
             if temporal_windows and carry_prefix_frames >= window_frames:
                 raise ValueError("Minimax H3 V2V: carry_prefix_frames ({}) must be less than window_frames ({}), so each "
@@ -403,7 +429,7 @@ class MiniMaxH3V2V(io.ComfyNode):
                                  min_final_window_frames if short_final_window else 0,
                                  tile_audio, color_match, tile_carry, plate if spatial_tiles else None, vae, plate_scale,
                                  tile_counts=(tiles_across, tiles_down) if spatial_tiles and tile_mode == "tile_count" else None,
-                                 carry_frames=carry, carry_mode=mode)
+                                 carry_frames=carry, carry_mode=mode, skip_tail=skip_tail)
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip) if clip is not None else None)
 
 
@@ -467,9 +493,13 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
             inputs=[
                 io.Latent.Input("latent", tooltip="The MiniMax H3 latent from Image to Video, Reference to Video or Empty MiniMax H3 AV Latent."),
                 io.Vae.Input("vae", tooltip="The MiniMax H3 video VAE."),
-                io.Image.Input("video", tooltip="The clip to extend (its frames). Resized to the latent's size if needed."),
+                io.Image.Input("video", optional=True, tooltip="The clip to extend (its frames). Resized to the latent's size if needed. Or connect clip_latent instead."),
                 io.Audio.Input("audio", optional=True, tooltip="The clip's audio, frozen with it. Without it, audio is generated for the whole video."),
                 io.Vae.Input("audio_vae", optional=True, tooltip="The MiniMax H3 audio VAE, needed with audio."),
+                io.Latent.Input("clip_latent", optional=True,
+                                tooltip="Instead of video: the clip as an H3 latent, e.g. one you generated and saved. Used as it "
+                                        "is, so it is not decoded and encoded again (no softening). Its audio comes with it. "
+                                        "Must be the same size as the video you generate."),
                 io.Combo.Input("position", options=list(POSITIONS), default=POSITIONS[0],
                                tooltip="Where the clip goes. start: at the start, the rest is generated after it. end: at the "
                                        "end, the rest is generated before it (a lead-in that arrives at your clip). custom: "
@@ -486,8 +516,9 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, latent, vae, video, audio=None, audio_vae=None, position=POSITIONS[0], frame_idx=0) -> io.NodeOutput:
-        out, n, start = freeze_clip(latent, vae, video, audio, audio_vae, position, frame_idx)
+    def execute(cls, latent, vae, video=None, audio=None, audio_vae=None, position=POSITIONS[0], frame_idx=0,
+                clip_latent=None) -> io.NodeOutput:
+        out, n, start = freeze_clip(latent, vae, video, audio, audio_vae, position, frame_idx, clip_latent)
         return io.NodeOutput(out, n, start)
 
 

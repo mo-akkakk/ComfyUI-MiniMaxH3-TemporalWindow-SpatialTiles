@@ -35,6 +35,8 @@ import comfy.samplers
 import comfy.utils
 from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
 
+from .h3_guides import current_step
+
 WRAPPER_KEY = "minimax_h3_windows"
 TEXT_SOURCE = "minimax_h3_text_source"
 CLIP_TOKENS = 5
@@ -77,21 +79,25 @@ def memory_note():
         return ""
 
 
-def plan_windows(latent_t, window_frames, overlap_frames, min_final_frames=0):
+def plan_windows(latent_t, window_frames, overlap_frames, min_final_frames=0, skip_tokens=0):
     """[(start, length)] in latent tokens, clip-aligned.
 
     The last window ends on the last frame. By default it is pulled back to the full window
     length. With min_final_frames > 0 it keeps its natural (shorter) length when that is at
     least min_final_frames, and is otherwise pulled back only far enough to reach that minimum.
+    skip_tokens: the last skip_tokens of each window are not kept (the next window remakes them), so the next
+    window starts that much earlier and carries the frames before them.
     """
     win = tokens_for_frames(window_frames)
     if window_frames <= 0 or win >= latent_t:
         return [(0, latent_t)]
-    ov = min(tokens_for_frames(overlap_frames), win - CLIP_TOKENS)
+    if skip_tokens <= 0 or win - 2 * CLIP_TOKENS < skip_tokens:
+        skip_tokens = 0                     # windows too short to drop a block from
+    ov = min(tokens_for_frames(overlap_frames), win - CLIP_TOKENS - skip_tokens)
     min_tok = min(win, tokens_for_frames(min_final_frames)) if min_final_frames > 0 else win
     windows = [(0, win)]
     while windows[-1][0] + win < latent_t:
-        start = windows[-1][0] + win - ov
+        start = windows[-1][0] + win - ov - skip_tokens
         if start + win > latent_t and latent_t - start < min_tok:
             start = (latent_t - min_tok) // CLIP_TOKENS * CLIP_TOKENS
         windows.append((start, min(win, latent_t - start)))
@@ -554,7 +560,8 @@ class WindowsWrapper:
     def __init__(self, window_frames, overlap_frames, carry_overlap, tile_h, tile_w, tile_overlap, crop_images,
                  min_final_frames=0, tile_audio="generate_once", color_match=False, tile_carry="own_tile",
                  plate=None, vae=None, plate_scale=1.0, schedule=None, image_policy="own_window", continuous=True,
-                 tile_counts=None, carry_frames=0, carry_mode="guide"):
+                 tile_counts=None, carry_frames=0, carry_mode="guide", skip_tail=False, keystone=False,
+                 keystone_step=1, audio_fade_ticks=0):
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
@@ -575,6 +582,17 @@ class WindowsWrapper:
         # nothing is regenerated, no extra tokens, and the hand-off is exact
         self.carry_mode = carry_mode
         self.tile_sync = tile_carry == "sync"  # tiles take every sampling step together, overlaps averaged each step
+        # drop the last 17 frames of each window (not the last window) before carrying: H3's final frames are a bit
+        # softer and its motion winds down there; the next window starts 17 frames earlier and makes them again
+        self.skip_tail = skip_tail
+        # keystone (prefix mode): from keystone_step on, the model sees window 1's first frame (made before any drift)
+        # in place of each later window's first frame; the window's real first frame stays in the result
+        self.keystone = keystone
+        self.keystone_step = keystone_step
+        self.key_state = None             # set per window while it samples; read by KeystoneWrapper
+        # prefix mode: the last audio_fade_ticks of the held audio are partly regenerated (mask ramping 0 -> 1), so
+        # the sound joins the new part smoothly instead of switching at one tick
+        self.audio_fade_ticks = audio_fade_ticks
         self.warned = set()
 
     def generation_state(self, windows, conds, latent_t, frozen=0):
@@ -589,11 +607,12 @@ class WindowsWrapper:
         # where each window's new frames start: windows run one after another, and everything before that frame
         # was made (and its actions told) by earlier windows
         new_at, done = {}, 0
+        skip = CLIP_TOKENS if self.skip_tail else 0
         for t0, tn in windows:
             f0 = frames_for_tokens(t0)
             # frames frozen at the start of the latent (Extend Video) are already made too
             new_at[f0] = max(f0, frozen, frames_for_tokens(done) if self.carry_overlap else 0)
-            done = max(done, t0 + tn)
+            done = max(done, t0 + tn - skip)   # a skipped tail is made again by the next window
         if frozen:
             logging.info("MiniMax H3 Long Generation: frames 0-{} are frozen (Extend Video); actions starting before "
                          "{:.2f} s are left out of the timeline.".format(frozen - 1, frozen / FPS))
@@ -625,7 +644,7 @@ class WindowsWrapper:
         return {"compose": compose, "image_frames": img_at, "policy": self.image_policy}
 
     @staticmethod
-    def prefix_window(lat_w, lat_a, mask_w, mask_a, c_lat, c_audio, a_off, device):
+    def prefix_window(lat_w, lat_a, mask_w, mask_a, c_lat, c_audio, a_off, device, fade=0):
         """prefix carry: put the carried frames (c_lat, first tokens of the window) and their audio (c_audio, from
         audio tick a_off of the window) into the window latent, and mark them clean (mask 0) so they are kept.
         The mask goes on `device` (the sampling device), where the sampler expects denoise masks to be."""
@@ -636,9 +655,34 @@ class WindowsWrapper:
         lat_w[:, :, :n] = c_lat.to(lat_w.dtype)
         mask_w[:, :, :n] = 0
         if c_audio is not None and c_audio.shape[-1] > 0:
-            lat_a[..., a_off:a_off + c_audio.shape[-1]] = c_audio.to(lat_a.dtype)
-            mask_a[..., a_off:a_off + c_audio.shape[-1]] = 0
+            na = c_audio.shape[-1]
+            lat_a[..., a_off:a_off + na] = c_audio.to(lat_a.dtype)
+            mask_a[..., a_off:a_off + na] = 0
+            fade = min(int(fade), na)
+            if fade > 0:
+                # the last `fade` held ticks are partly regenerated, more toward the join (a mask between 0 and 1
+                # runs that tick at mask x sigma), so the held sound hands over smoothly
+                ramp = torch.arange(1, fade + 1, dtype=mask_a.dtype, device=mask_a.device) / (fade + 1)
+                mask_a[..., a_off + na - fade:a_off + na] = ramp
         return comfy.utils.pack_latents([lat_w, lat_a])[0], comfy.utils.pack_latents([mask_w, mask_a])[0]
+
+    @staticmethod
+    def keystone_state(guider, p_lat, shapes, key_lat):
+        """What KeystoneWrapper needs for one window: its real first frame and the keystone, both in the model's
+        latent space (as the sampler holds them)."""
+        model = guider.model_patcher.model
+        saved = getattr(model, "latent_shapes", None)
+        try:
+            model.latent_shapes = shapes
+            real = comfy.utils.unpack_latents(model.process_latent_in(p_lat), shapes)
+            v, a = real[0].clone(), real[1]
+            raw_v, raw_a = comfy.utils.unpack_latents(p_lat, shapes)[:2]
+            raw_v = raw_v.clone()
+            raw_v[:, :, 0:1] = key_lat.to(raw_v.dtype)
+            key = comfy.utils.unpack_latents(model.process_latent_in(comfy.utils.pack_latents([raw_v, raw_a])[0]), shapes)[0]
+        finally:
+            model.latent_shapes = saved
+        return {"real": v[:, :, 0:1].clone(), "key": key[:, :, 0:1].clone(), "used": 0}
 
     def sample_window_sync(self, executor, guider, tile_conds, tile_shapes, boxes, weights, p_noise, p_lat, p_mask,
                            shapes, sampler, sigmas, disable_pbar, seed):
@@ -707,7 +751,8 @@ class WindowsWrapper:
             return executor(noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed, latent_shapes=latent_shapes)
         vshape, ashape = latent_shapes[0], latent_shapes[1]
         latent_t, lat_h, lat_w, audio_t = vshape[2], vshape[3], vshape[4], ashape[-1]
-        windows = plan_windows(latent_t, self.window_frames, self.overlap_frames, self.min_final_frames)
+        skip = CLIP_TOKENS if self.skip_tail else 0
+        windows = plan_windows(latent_t, self.window_frames, self.overlap_frames, self.min_final_frames, skip)
         if self.tile_counts is not None:
             xs = plan_tiles_count(lat_w, self.tile_counts[0], self.tile_overlap)
             ys = plan_tiles_count(lat_h, self.tile_counts[1], self.tile_overlap)
@@ -785,6 +830,8 @@ class WindowsWrapper:
                 sum(1 for k, v in text_cache.items() if k[0] == "plate" and v is not None)))
 
         done_t = done_a = 0
+        good_t = good_a = 0  # end of what later windows may build on (done minus a skipped tail)
+        key_lat = None       # keystone: window 1's first latent frame
         prev_tiles = {}  # (yi, xi) -> (t0, raw tile output of the previous window), for tile_carry="own_tile"
         steps = sigmas.shape[-1] - 1
         try:
@@ -793,8 +840,8 @@ class WindowsWrapper:
                 a1 = audio_t if wi == len(windows) - 1 else min(audio_t, a0 + audio_ticks(frames_for_tokens(tn)))
                 carry_t = carry_s = 0
                 c_a0 = c_a1 = a0
-                if self.carry_overlap and done_t > t0:
-                    carry_t = tokens_for_frames(frames_for_tokens(done_t - t0))
+                if self.carry_overlap and good_t > t0:
+                    carry_t = tokens_for_frames(frames_for_tokens(good_t - t0))
                     if self.carry_frames and self.carry_mode != "prefix":
                         # only the last carry_frames of the overlap, right before the window's new frames: fewer
                         # extra tokens (less memory); the whole overlap is still crossfaded
@@ -824,11 +871,11 @@ class WindowsWrapper:
                         carry = {"resolved_frame_index": fs, "latent": c_lat}
                         if carry_s == 0:
                             c_a0 = a0
-                            c_a1 = a0 + min(done_a - a0, audio_ticks(frames_for_tokens(carry_t)))
+                            c_a1 = a0 + min(good_a - a0, audio_ticks(frames_for_tokens(carry_t)))
                         else:
                             f_abs = frames_for_tokens(t0)
                             c_a0 = audio_ticks(f_abs + fs)
-                            c_a1 = min(done_a, audio_ticks(f_abs + fs + frames_for_tokens(carry_t)))
+                            c_a1 = min(good_a, audio_ticks(f_abs + fs + frames_for_tokens(carry_t)))
                         if c_a1 > c_a0:
                             carry["audio_latent"] = out_a[..., c_a0:c_a1].clone()
                     prefix = None
@@ -852,8 +899,17 @@ class WindowsWrapper:
                         p_lat, p_mask = self.prefix_window(
                             lat_v[vs], lat_a[..., a0:a1], masks[0].expand(vshape)[vs] if masks is not None else None,
                             masks[1].expand(ashape)[..., a0:a1] if masks is not None else None, *prefix,
-                            guider.model_patcher.load_device)
-                    res = executor(p_noise, p_lat, sampler, sigmas, p_mask, None, disable_pbar, seed, latent_shapes=shapes)
+                            guider.model_patcher.load_device, self.audio_fade_ticks)
+                    if self.keystone and prefix is not None and key_lat is not None and not split_space:
+                        self.key_state = self.keystone_state(guider, p_lat, shapes, key_lat)
+                    try:
+                        res = executor(p_noise, p_lat, sampler, sigmas, p_mask, None, disable_pbar, seed, latent_shapes=shapes)
+                    finally:
+                        used = (self.key_state or {}).get("used", 0)
+                        self.key_state = None
+                    if self.keystone and prefix is not None and key_lat is not None and not split_space:
+                        logging.info("MiniMax H3 Long Generation: keystone (window 1's first frame) shown to window {} from "
+                                     "step {} ({} model call(s)).".format(wi + 1, self.keystone_step, used))
                     rv, ra = comfy.utils.unpack_latents(res, shapes)[:2]
                     rv = rv.float().cpu()
                     w = tile_weight(ys, xs, yi, xi).view(1, 1, 1, y1 - y0, x1 - x0)
@@ -886,7 +942,8 @@ class WindowsWrapper:
                         p_lat, p_mask = self.prefix_window(
                             lat_v[vs], lat_a[..., a0:a1], masks[0].expand(vshape)[vs] if masks is not None else None,
                             masks[1].expand(ashape)[..., a0:a1] if masks is not None else None,
-                            out_v[:, :, t0:t0 + carry_t].clone(), c_audio, c_a0 - a0, guider.model_patcher.load_device)
+                            out_v[:, :, t0:t0 + carry_t].clone(), c_audio, c_a0 - a0, guider.model_patcher.load_device,
+                            self.audio_fade_ticks)
                     boxes = [(ys[yi][0], ys[yi][1], xs[xi][0], xs[xi][1]) for yi, xi in tiles]
                     win_v, win_a = self.sample_window_sync(
                         executor, guider, sync_conds, sync_shapes, boxes, [tile_weight(ys, xs, yi, xi) for yi, xi in tiles],
@@ -898,21 +955,31 @@ class WindowsWrapper:
                 if split_space and self.tile_audio == "keep_input":
                     win_a = lat_a[..., a0:a1].float().cpu()
 
-                ov_t = max(0, done_t - t0)
+                # the overlap that is crossfaded: up to the end of what may be built on; a skipped tail after it is
+                # simply replaced by this window's frames
+                ov_t = max(0, min(good_t, t0 + tn) - t0)
                 if ov_t > 0 and self.color_match:
-                    dc = dc_offset([(win_v[:, :, :ov_t], out_v[:, :, t0:done_t])])
+                    dc = dc_offset([(win_v[:, :, :ov_t], out_v[:, :, t0:t0 + ov_t])])
                     if dc is not None:
                         win_v = win_v - dc.view(1, -1, 1, 1, 1)
                 if ov_t > 0:
                     fade = ease_in_out(ov_t).view(1, 1, -1, 1, 1)
-                    out_v[:, :, t0:done_t] = out_v[:, :, t0:done_t] * (1 - fade) + win_v[:, :, :ov_t] * fade
+                    out_v[:, :, t0:t0 + ov_t] = out_v[:, :, t0:t0 + ov_t] * (1 - fade) + win_v[:, :, :ov_t] * fade
                 out_v[:, :, t0 + ov_t:t0 + tn] = win_v[:, :, ov_t:]
-                ov_a = max(0, min(done_a, a1) - a0)
+                ov_a = max(0, min(good_a, a1) - a0)
                 if ov_a > 0:
                     fade = ease_in_out(ov_a)
                     out_a[..., a0:a0 + ov_a] = out_a[..., a0:a0 + ov_a] * (1 - fade) + win_a[..., :ov_a] * fade
                 out_a[..., a0 + ov_a:a1] = win_a[..., ov_a:]
                 done_t, done_a = max(done_t, t0 + tn), max(done_a, a1)
+                if self.keystone and key_lat is None and t0 == 0:
+                    key_lat = out_v[:, :, 0:1].clone()
+                    if self.carry_mode != "prefix" or split_space:
+                        logging.warning("MiniMax H3 Long Generation: keystone works with carry_mode = prefix (and no "
+                                        "tiles); it is not used.")
+                last = wi == len(windows) - 1
+                good_t = done_t - (0 if last else skip)
+                good_a = done_a if last else min(done_a, audio_ticks(frames_for_tokens(good_t)))
                 logging.info("MiniMax H3 windows: window {}/{} done (frames {}-{}, {} frames carried in){}.".format(
                     wi + 1, len(windows), frames_for_tokens(t0), frames_for_tokens(t0 + tn) - 1,
                     frames_for_tokens(carry_t) if carry_t else 0, memory_note()))
@@ -926,10 +993,42 @@ class WindowsWrapper:
         return comfy.utils.pack_latents([out_v, out_a])[0]
 
 
+class KeystoneWrapper:
+    """APPLY_MODEL wrapper for the Long Generation keystone: while a window samples (holder.key_state set), from
+    holder.keystone_step on the model sees the keystone in place of the window's first frame. That frame is frozen
+    (noise mask 0), so the sampler keeps the real one and the result is unchanged there; only what the model looks at
+    changes, pulling the window's look back to window 1's first frame."""
+
+    def __init__(self, holder):
+        self.holder = holder
+
+    def __call__(self, executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options={}, **kwargs):
+        st = self.holder.key_state
+        shapes = kwargs.get("latent_shapes")
+        if st is not None and shapes is not None and torch.is_tensor(x) and not getattr(x, "is_nested", False):
+            step = current_step(t, transformer_options)
+            if step is not None and step >= self.holder.keystone_step:
+                import comfy.ldm.minimax.model as mm
+                parts = comfy.utils.unpack_latents(x, shapes)
+                v = parts[0].clone()
+                # frozen rows hold aug * clean + (1 - aug) * noise: swap the clean part, keep the noise part
+                aug = getattr(mm, "VISUAL_COND_TIMESTEP", 1.0)
+                v[:, :, 0:1] += (aug * (st["key"] - st["real"])).to(device=v.device, dtype=v.dtype)
+                x = comfy.utils.pack_latents([v] + list(parts[1:]))[0]
+                st["used"] = st.get("used", 0) + 1
+        return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
+
+
+KEYSTONE_KEY = "minimax_h3_keystone"
+
+
 def apply(model, wrapper):
     m = model.clone()
     m.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, WRAPPER_KEY)
     m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.OUTER_SAMPLE, WRAPPER_KEY, wrapper)
+    m.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, KEYSTONE_KEY)
+    if getattr(wrapper, "keystone", False):
+        m.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, KEYSTONE_KEY, KeystoneWrapper(wrapper))
     return m
 
 

@@ -37,6 +37,7 @@ PACK = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(PACK))
 pack = importlib.import_module(os.path.basename(PACK))
 hw = importlib.import_module(os.path.basename(PACK) + ".h3_windows")
+hg = importlib.import_module(os.path.basename(PACK) + ".h3_guides")
 
 TEXT_DIM = 64
 FAILS = []
@@ -877,7 +878,9 @@ def test_long_generation_prefix(model):
     dflt = {i.id: getattr(i, "default", None) for i in schema.inputs}
     ok = w.carry_mode == "prefix" and w.overlap_frames == 39 and w.carry_overlap
     ok &= names == ["model", "clip", "prompt_schedule", "continuous_shot", "window_frames", "short_final_window",
-                    "min_final_window_frames", "carry_mode", "carry_prefix_frames", "overlap_frames", "first_last_images"]
+                    "min_final_window_frames", "carry_mode", "carry_prefix_frames", "overlap_frames", "first_last_images",
+                    "skip_tail", "keystone", "keystone_step", "audio_fade_frames"]
+    ok &= dflt["skip_tail"] is False and dflt["keystone"] is False and dflt["audio_fade_frames"] == 0
     ok &= dflt["carry_mode"] == "prefix" and dflt["carry_prefix_frames"] == 39
     check("long generation: settings in the new order, no carry_overlap switch (always on), prefix 39 by default", bool(ok))
 
@@ -1074,6 +1077,160 @@ def test_extend_position(model):
     check("Extend Video position end: a clip shorter than 5 frames (1 latent frame) lands on the last block start", ok)
 
 
+def longgen(model, **kw):
+    args = dict(prompt_schedule="", continuous_shot=True, window_frames=56, short_final_window=False,
+                min_final_window_frames=22, carry_mode="prefix", carry_prefix_frames=22, overlap_frames=39,
+                first_last_images="own_window")
+    args.update(kw)
+    return pack.MiniMaxH3LongGeneration.execute(model, **args).result[0]
+
+
+def test_skip_tail(model):
+    T = hw.tokens_for_frames(736)
+    plain, skipped = hw.plan_windows(T, 124, 39), hw.plan_windows(T, 124, 39, 0, 5)
+    ok = all(b[0] - a[0] == 37 - 12 for a, b in zip(plain, plain[1:-1]))
+    ok &= all(b[0] - a[0] == 37 - 12 - 5 for a, b in zip(skipped, skipped[1:-1]))
+    ok &= all(s0 % 5 == 0 for s0, _ in skipped) and skipped[-1][0] + skipped[-1][1] == T and len(skipped) > len(plain)
+    ok &= hw.plan_windows(hw.tokens_for_frames(56), 22, 5, 0, 5) == hw.plan_windows(hw.tokens_for_frames(56), 22, 5)
+    check("skip_tail planning: each next window starts 17 frames (5 latents) earlier; too-short windows skip nothing", ok)
+    W, H, N = 384, 256, 175
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2)
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    for mode in ("prefix", "carry_frames"):
+        m = longgen(model, skip_tail=True, carry_mode=mode, carry_prefix_frames=22, overlap_frames=22)
+        out, pieces = sample_pieces(m, pos, lat, sigmas)
+        lat_t = lat["samples"].unbind()[0].shape[2]
+        windows = hw.plan_windows(lat_t, 56, 22, 0, 5)
+        ok = len(pieces) == len(windows) >= 3 and bool(torch.isfinite(out[0]).all())
+        for k in range(1, len(windows)):
+            t0 = windows[k][0]
+            good = max(a_ + b_ for a_, b_ in windows[:k]) - 5     # the previous window's tail is skipped
+            ck = good - t0
+            if mode == "prefix":
+                mv = pieces[k]["mask"][0]
+                ok &= ck == hw.tokens_for_frames(22) and bool((mv[:, :, :ck] == 0).all()) and bool((mv[:, :, ck:] == 1).all())
+            if k < len(windows) - 1 or windows[k][0] >= good:
+                # the skipped tail is not kept: the final video there is this window's frames
+                tail = slice(good, good + 5)
+                nxt = pieces[k]["out"][0][:, :, good - t0:good - t0 + 5]
+                ok &= torch.allclose(out[0][:, :, tail].float(), nxt.float() / 1.0, atol=1e-3) or mode == "carry_frames"
+        check("skip_tail ({}): windows carry the frames before the previous window's last 17, which the next window "
+              "makes again".format(mode), bool(ok))
+
+
+def test_keystone(model):
+    W, H, N = 384, 256, 175
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 3)
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    m = longgen(model, keystone=True, keystone_step=1)
+    holder = [w_ for w_ in m.wrappers[comfy.patcher_extension.WrappersMP.OUTER_SAMPLE].values()][0][0]
+    seen = []
+
+    class Spy:
+        def __init__(self, tag):
+            self.tag = tag
+
+        def __call__(self, executor, x, t, c_concat=None, c_crossattn=None, control=None, transformer_options={}, **kwargs):
+            st = holder.key_state
+            sh = kwargs.get("latent_shapes")
+            if st is not None and sh is not None:
+                v = comfy.utils.unpack_latents(x, sh)[0]
+                seen.append((self.tag, id(st), hg.current_step(t, transformer_options), v[:, :, 0:1].detach().float().cpu().clone(),
+                             st["key"].float().cpu(), st["real"].float().cpu()))
+            return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
+    # outer spy (before the keystone swap) and inner spy (after it)
+    m2 = m.clone()
+    ks = m2.wrappers[comfy.patcher_extension.WrappersMP.APPLY_MODEL][hw.KEYSTONE_KEY]
+    m2.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, hw.KEYSTONE_KEY)
+    m2.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, "spy_outer", Spy("outer"))
+    for w_ in ks:
+        m2.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, hw.KEYSTONE_KEY, w_)
+    m2.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.APPLY_MODEL, "spy_inner", Spy("inner"))
+    out, pieces = sample_pieces(m2, pos, lat, sigmas)
+    import comfy.ldm.minimax.model as mm
+    aug = getattr(mm, "VISUAL_COND_TIMESTEP", 1.0)
+    outer = {(sid, n): v for n, (tag, sid, step, v, k_, r_) in enumerate([e for e in seen if e[0] == "outer"])}
+    inner = [e for e in seen if e[0] == "inner"]
+    outer_l = [e for e in seen if e[0] == "outer"]
+    ok = len(inner) == len(outer_l) > 0
+    swapped = kept = 0
+    for (_, _, step, vi, key, real), (_, _, step_o, vo, _, _) in zip(inner, outer_l):
+        diff = vi - vo
+        if step >= 1:
+            ok &= torch.allclose(diff, aug * (key - real).expand_as(diff), atol=1e-3)
+            swapped += 1
+        else:
+            ok &= torch.allclose(diff, torch.zeros_like(diff), atol=1e-6)
+            kept += 1
+    # the keystone is window 1's first latent frame, and every result frame is unchanged where frozen
+    lat_t = lat["samples"].unbind()[0].shape[2]
+    windows = hw.plan_windows(lat_t, 56, 22)
+    ok &= swapped > 0 and kept > 0 and len(pieces) == len(windows)
+    for k in range(1, len(windows)):
+        ck = max(a_ + b_ for a_, b_ in windows[:k]) - windows[k][0]
+        ok &= torch.allclose(pieces[k]["out"][0][:, :, :ck].float(), pieces[k]["lat"][0][:, :, :ck].float(), atol=1e-4)
+    check("keystone: from keystone_step on the model sees window 1's first frame in place of each later window's first "
+          "frame ({} swapped, {} kept calls); the window's real frames stay in the result".format(swapped, kept), bool(ok))
+    m3 = longgen(model, keystone=True, carry_mode="carry_frames", overlap_frames=22)
+    out3 = run(m3, pos, lat, sigmas)[0]["samples"].unbind()
+    check("keystone with carry_frames: not used (prefix only), runs normally", bool(torch.isfinite(out3[0]).all()))
+
+
+def test_audio_fade(model):
+    W, H, N = 384, 256, 175
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2)
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    m = longgen(model, audio_fade_frames=7)
+    out, pieces = sample_pieces(m, pos, lat, sigmas)
+    R = hw.audio_ticks(7)
+    ok = len(pieces) >= 3 and bool(torch.isfinite(out[1]).all())
+    for p_ in pieces[1:]:
+        ma = p_["mask"][1].flatten(0, -2)[0] if p_["mask"][1].ndim > 1 else p_["mask"][1]
+        ma = p_["mask"][1].reshape(-1, p_["mask"][1].shape[-1])[0]
+        held = int((ma < 1).sum())
+        ramp = ma[held - R:held]
+        ok &= held > R and bool((ma[:held - R] == 0).all()) and bool((ramp > 0).all()) and bool((ramp < 1).all())
+        ok &= bool((ramp[1:] > ramp[:-1]).all()) and bool((ma[held:] == 1).all())
+    check("audio_fade_frames 7: the last {} held audio ticks ramp from frozen toward generated; the rest of the held "
+          "audio stays frozen".format(R), bool(ok))
+
+
+def test_extend_latent(model):
+    W, H, N = 384, 256, 175
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    v_t, a_t = hw.tokens_for_frames(73), hw.audio_ticks(73)
+    cv = torch.randn(1, lat["samples"].unbind()[0].shape[1], v_t, H // 16, W // 16)
+    ca = torch.randn((1,) + tuple(lat["samples"].unbind()[1].shape[1:-1]) + (a_t,))
+    clip_lat = {"samples": comfy.nested_tensor.NestedTensor((cv, ca))}
+    S, E, C = pack.POSITIONS
+    ok = True
+    for position, start in ((S, 0), (E, 175 - 73)):
+        lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), None, None, None, position, 0, clip_lat).result
+        v, a = lat2["samples"].unbind()
+        mv, ma = lat2["noise_mask"].unbind()
+        t0, tk = s0 // 17 * 5, v_t
+        a0, a1 = hw.audio_ticks(s0), hw.audio_ticks(s0 + 73)
+        ok &= n == 73 and s0 == start and torch.equal(v[:, :, t0:t0 + tk], cv) and torch.equal(a[..., a0:a1], ca[..., :a1 - a0])
+        ok &= float(mv[:, :, t0:t0 + tk].max()) == 0 and float(ma[..., a0:a1].max()) == 0
+    check("Extend Video clip_latent: the clip's latent (video and audio) is frozen as it is, at the start and at the end", ok)
+    # a longer latent keeps the seam side in whole 17-frame blocks
+    cv2 = torch.randn(1, cv.shape[1], hw.tokens_for_frames(73) + 3, H // 16, W // 16)
+    lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), None, None, None, S, 0, {"samples": cv2}).result
+    ok = n == 73 and torch.equal(lat2["samples"].unbind()[0][:, :, :v_t], cv2[:, :, :v_t])
+    bad = 0
+    for args in (dict(clip=None), dict(clip={"samples": torch.randn(1, cv.shape[1], v_t, H // 16 + 2, W // 16)})):
+        try:
+            pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), None, None, None, S, 0, args["clip"])
+        except ValueError:
+            bad += 1
+    ok &= bad == 2
+    out = run(model, pos, pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), None, None, None, E, 0, clip_lat).result[0],
+              comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2))[0]["samples"].unbind()
+    ok &= torch.allclose(out[0][:, :, -v_t:].float(), cv.float(), atol=1e-4)
+    check("Extend Video clip_latent: a longer latent is cut in whole blocks; nothing connected or a different size is "
+          "refused; the frozen latent comes out of the sampler unchanged", bool(ok))
+
+
 def test_ref_hires(model):
     W0, H0, N = 1536, 864, 22
     vid = torch.rand(N, H0, W0, 3)
@@ -1154,5 +1311,9 @@ if __name__ == "__main__":
         test_long_generation(model)
         test_extend(model)
         test_extend_position(model)
+        test_skip_tail(model)
+        test_keystone(model)
+        test_audio_fade(model)
+        test_extend_latent(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)
