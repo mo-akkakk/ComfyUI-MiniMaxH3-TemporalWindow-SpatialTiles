@@ -182,6 +182,11 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                              tooltip="carry_mode = prefix: the last frames of the held (carried) audio are partly regenerated, more "
                                      "toward the join, so the sound hands over smoothly instead of switching at one point. 0 = off; "
                                      "7 (about 0.3 s) to try if you hear a pop or jump at window joins."),
+                io.Boolean.Input("hard_cuts", default=False,
+                                 tooltip="For a video of several shots. A timeline line that starts with \"cut:\", \"[Shot N]\" or "
+                                         "\"hard cut\" starts a new shot: a new window starts there (snapped to the nearest 17-frame "
+                                         "block) and nothing is carried across the cut, so the new shot starts fresh. Within a shot, "
+                                         "windows carry on as usual. Each window is told only its own shot's lines."),
             ],
             outputs=[io.Model.Output(), io.Clip.Output()],
         )
@@ -189,7 +194,7 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
     @classmethod
     def execute(cls, model, prompt_schedule, continuous_shot, window_frames, short_final_window, min_final_window_frames,
                 carry_mode, carry_prefix_frames, overlap_frames, first_last_images="own_window", skip_tail=False,
-                keystone=False, keystone_step=1, audio_fade_frames=0, clip=None) -> io.NodeOutput:
+                keystone=False, keystone_step=1, audio_fade_frames=0, hard_cuts=False, clip=None) -> io.NodeOutput:
         if carry_mode == "prefix":
             if carry_prefix_frames >= window_frames:
                 raise ValueError("Minimax H3 Long Generation: carry_prefix_frames ({}) must be less than window_frames ({}), "
@@ -203,7 +208,8 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                  schedule=parse_schedule(prompt_schedule), image_policy=first_last_images,
                                  continuous=continuous_shot, carry_frames=carry, carry_mode=mode, skip_tail=skip_tail,
                                  keystone=keystone, keystone_step=keystone_step,
-                                 audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0)
+                                 audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0,
+                                 hard_cuts=hard_cuts)
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
 
 

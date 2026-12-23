@@ -23,6 +23,9 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 ## What's new
 
+**1.11.0**
+- Long Generation: new **`hard_cuts`** option for a video made of several shots (thanks to Network-Guy8 for the report, #2). Timeline lines that start with `cut:`, `[Shot N]` or `hard cut` start a new shot: a new window starts exactly there (snapped to the nearest 17-frame block), and nothing is carried across the cut — no frozen frames, no crossfade, no audio — so the new shot starts fresh instead of continuing the last one. Within a shot, windows carry on as usual. Each window is told only its own shot's lines, with the cut marker removed. Off by default. See [Several shots](#several-shots-hard_cuts).
+
 **1.10.0** — fixes for long videos. All new settings are at the end of each node and off by default, so saved workflows give the same result.
 - V2V and Long Generation: **`skip_tail`** — drop the last 17 frames of each window before the next window carries on, because H3's final frames are slightly softer and its motion winds down there. The next window starts 17 frames earlier, carries the good frames before them and makes those 17 again in its strong middle. About 10% more time on long videos.
 - Long Generation: **`keystone`** + **`keystone_step`** — against the slow drift of colour, light and sharpness over many windows: every later window is shown window 1's first frame (made before any drift) in place of its own first frame, from `keystone_step` on. The window's real frames are not changed. Needs `carry_mode` = prefix.
@@ -377,6 +380,23 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 - **One small action per line**, each continuing from the previous one. Give each action a few seconds. H3 sees the next action coming and may start it a little early — if it does, space the times further apart.
 - **Reference to Video works too:** put the tags in the scene (`<Picture 1> is the man, <Picture 2> is the bakery`), and use them in the timeline if you like. Pictures and reference audio are shown to every window. For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
 
+#### Several shots (hard_cuts)
+
+By default Long Generation makes **one continuous shot**: every window continues from the end of the previous one. Turning `continuous_shot` off only removes the "One continuous shot, no cuts." line from the prompts — the windows still carry on from each other, so a "cut" in the timeline tends to become the next character walking into the previous shot.
+
+For a video made of several shots, turn on **`hard_cuts`** and start each new shot's line with `cut:`, `[Shot N]` or `hard cut`:
+```
+0s: [Shot 1] Full-body shot of <Picture 1> alone, waving to the right.
+7s: [Shot 2] Hard cut to <Picture 2> alone, smiling and waving back.
+11s: [Shot 3] Hard cut to a wide shot of <Picture 1> and <Picture 2> exchanging a high five.
+```
+- **A new window starts at each cut**, and nothing is carried across it: no frozen frames, no crossfade, no audio. The new shot starts fresh.
+- **The cut snaps to the nearest 17-frame block** (a window can only start there): 7 s → frame 170 (7.08 s), 11 s → frame 272 (11.33 s). The console lists where each cut landed.
+- **Each window is told only its own shot's lines.** The cut marker is removed, so the shot's first window gets `<Picture 2> alone, smiling and waving back` from 0 s — not "hard cut to", which would make it cut again inside itself.
+- **Within a shot**, windows carry on as usual (prefix, skip_tail, keystone — the keystone is each shot's own first frame), so a long shot is still continuous. Keep `continuous_shot` on: each window is inside one shot.
+- Lines without a marker continue the current shot. Works with `prompt_schedule` and with a timeline in the prompt box.
+- Reference images are shared by all shots: describe who is in each shot clearly (`<Picture 2> alone`), as H3 may still bring in a character it was given.
+
 ### Settings
 
 | Setting | What it does |
@@ -393,6 +413,7 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 | `keystone` | Off by default; `carry_mode` = prefix. Against the slow drift of colour, light and sharpness over many windows: every later window is shown window 1's first frame (the only frame made before any drift) in place of its own first frame. The window's real frames are kept in the result; only what the model looks at changes. |
 | `keystone_step` | From which sampling step (0 = first) the keystone is shown. The steps before let each window set its own pose. `1` for 4–8 step LoRAs, about a quarter of the steps otherwise. |
 | `audio_fade_frames` | `0` = off; `carry_mode` = prefix. The last frames of the carried audio are partly regenerated, more toward the join, so the sound hands over smoothly. `7` (about 0.3 s) if you hear a pop or jump at window joins. |
+| `hard_cuts` | Off by default. For a video of several shots: timeline lines starting with `cut:`, `[Shot N]` or `hard cut` start a new shot, with a new window at the cut and nothing carried across it. See [Several shots](#several-shots-hard_cuts). |
 
 There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 

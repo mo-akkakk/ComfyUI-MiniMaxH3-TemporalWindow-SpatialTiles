@@ -879,8 +879,9 @@ def test_long_generation_prefix(model):
     ok = w.carry_mode == "prefix" and w.overlap_frames == 39 and w.carry_overlap
     ok &= names == ["model", "clip", "prompt_schedule", "continuous_shot", "window_frames", "short_final_window",
                     "min_final_window_frames", "carry_mode", "carry_prefix_frames", "overlap_frames", "first_last_images",
-                    "skip_tail", "keystone", "keystone_step", "audio_fade_frames"]
+                    "skip_tail", "keystone", "keystone_step", "audio_fade_frames", "hard_cuts"]
     ok &= dflt["skip_tail"] is False and dflt["keystone"] is False and dflt["audio_fade_frames"] == 0
+    ok &= dflt["hard_cuts"] is False
     ok &= dflt["carry_mode"] == "prefix" and dflt["carry_prefix_frames"] == 39
     check("long generation: settings in the new order, no carry_overlap switch (always on), prefix 39 by default", bool(ok))
 
@@ -1231,6 +1232,92 @@ def test_extend_latent(model):
           "refused; the frozen latent comes out of the sampler unchanged", bool(ok))
 
 
+def test_hard_cuts(model):
+    # the issue's case: 362 frames, window 158, prefix 39, skip_tail; cuts at 7 s and 11 s
+    sched = hw.parse_schedule("0s: [Shot 1] Full-body shot of <Picture 1> alone, waving to the right.\n"
+                              "7s: [Shot 2] Hard cut to <Picture 2> alone, smiling and waving back.\n"
+                              "11s: [Shot 3] Hard cut to a wide shot of <Picture 1> and <Picture 2> exchanging a high five.")
+    T = hw.tokens_for_frames(362)
+    shots = hw.plan_shots(sched, T)
+    windows, cut_at = hw.plan_shot_windows(T, shots, 158, 39, 0, 5)
+    cuts = [hw.frames_for_tokens(t) for t, _ in shots]
+    ok = cuts == [170, 272] and [i for _, i in shots] == [1, 2] and sorted(hw.frames_for_tokens(t) for t in cut_at) == cuts
+    ok &= all(t0 % 5 == 0 for t0, _ in windows) and windows[-1][0] + windows[-1][1] == T
+    for k, (t, _) in enumerate(shots):
+        before = [w for w in windows if w[0] < t]
+        ok &= max(a + b for a, b in before) >= t + 2     # the shot before reaches the cut
+        ok &= (t, ) == tuple(w[0] for w in windows if w[0] == t)
+    ok &= hw.shot_text("[Shot 2] Hard cut to <Picture 2> alone, smiling") == "<Picture 2> alone, smiling"
+    ok &= hw.shot_text("cut: a wide shot") == "A wide shot" and hw.shot_text("he waves") == "he waves"
+    ok &= hw.is_cut("[Shot 3] x") and hw.is_cut("Cut: x") and hw.is_cut("hard cut to x") and not hw.is_cut("he cuts bread")
+    check("hard_cuts planning (issue #2's case): cuts at 7 s / 11 s snap to frames 170 / 272, a window starts at each, "
+          "the shot before reaches the cut: {}".format([(hw.frames_for_tokens(a), hw.frames_for_tokens(a + b) - 1) for a, b in windows]), ok)
+
+    W, H, N = 384, 256, 175
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2)
+    sched_txt = ("0s: [Shot 1] the man walks in\n2s: he stops\n3s: [Shot 2] Hard cut to the woman waving\n"
+                 "5s: cut: a wide shot of both")
+    for source in ("schedule", "prompt"):
+        log = []
+        if source == "schedule":
+            m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule=sched_txt, continuous_shot=True,
+                window_frames=56, short_final_window=False, min_final_window_frames=22, carry_mode="prefix",
+                carry_prefix_frames=22, overlap_frames=39, first_last_images="own_window", hard_cuts=True,
+                clip=GenClip(log)).result
+            prompt = "A street at dusk."
+        else:
+            m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule="", continuous_shot=True,
+                window_frames=56, short_final_window=False, min_final_window_frames=22, carry_mode="prefix",
+                carry_prefix_frames=22, overlap_frames=39, first_last_images="own_window", hard_cuts=True,
+                clip=GenClip(log)).result
+            prompt = ("A street at dusk.\n[0s-2s] [Shot 1] the man walks in\n[2s-3s] he stops\n"
+                      "[3s-5s] [Shot 2] Hard cut to the woman waving\n[5s-7.3s] cut: a wide shot of both")
+        pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), prompt, W, H, N).result[:2]
+        n0 = len(log)
+        out, pieces = sample_pieces(m, pos, lat, sigmas)
+        T = lat["samples"].unbind()[0].shape[2]
+        ents = hw.parse_schedule(sched_txt) if source == "schedule" else hw.split_timeline(prompt)[1]
+        shots = hw.plan_shots(ents, T)
+        windows, cut_at = hw.plan_shot_windows(T, shots, 56, 22, 0, 0)
+        texts = [e[0] for e in log[n0:]]
+        ok = [hw.frames_for_tokens(t) for t, _ in shots] == [68, 119] and len(pieces) == len(windows) == len(texts)
+        out_v = out[0]
+        for k, (t0, tn) in enumerate(windows):
+            mv = pieces[k]["mask"][0] if pieces[k]["mask"] is not None else None
+            txt = texts[k]
+            f0 = hw.frames_for_tokens(t0)
+            shot = 0 if f0 < 68 else (1 if f0 < 119 else 2)
+            if t0 in cut_at:
+                ok &= mv is None or bool((mv == 1).all())                       # nothing frozen at a cut
+                nxt = windows[k + 1][0] if k + 1 < len(windows) else T
+                keep = min(nxt, t0 + tn) - t0
+                ok &= torch.allclose(out_v[:, :, t0:t0 + keep].float(), pieces[k]["out"][0][:, :, :keep].float(), atol=1e-4)
+            elif k > 0:
+                ok &= mv is not None and bool((mv[:, :, :hw.tokens_for_frames(22)] == 0).all())  # carried within a shot
+            told = {"man": "walks in" in txt or "stops" in txt, "woman": "woman waving" in txt, "wide": "wide shot" in txt}
+            said = [k_ for k_, v in told.items() if v]
+            ok &= said in ([], [["man"], ["woman"], ["wide"]][shot]) and (said != [] or t0 not in cut_at)
+            ok &= "Hard cut" not in txt and "[Shot" not in txt and "cut:" not in txt
+            if t0 in cut_at:
+                ok &= "[0s-" in txt     # the shot's first line starts at the window's start
+        check("hard_cuts ({}): a new window starts at each cut with nothing frozen or crossfaded, windows within a shot "
+              "carry as usual, each window is told only its own shot's lines (cut markers removed)".format(source), bool(ok))
+        print("    prompts:", [t.split("Timeline:")[-1].strip().replace("\n", " | ")[:70] for t in texts])
+    # hard_cuts on but no cut lines: same as before
+    log = []
+    m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule="0s: he walks\n3s: he waves", continuous_shot=True,
+        window_frames=56, short_final_window=False, min_final_window_frames=22, carry_mode="prefix",
+        carry_prefix_frames=22, overlap_frames=39, first_last_images="own_window", hard_cuts=True, clip=GenClip(log)).result
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), "x", W, H, N).result[:2]
+    o1 = run(m, pos, lat, sigmas)[0]["samples"].unbind()[0]
+    m2, c2 = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule="0s: he walks\n3s: he waves", continuous_shot=True,
+        window_frames=56, short_final_window=False, min_final_window_frames=22, carry_mode="prefix",
+        carry_prefix_frames=22, overlap_frames=39, first_last_images="own_window", hard_cuts=False, clip=GenClip([])).result
+    pos2, lat2 = h3.MiniMaxH3ImageToVideo.execute(c2, FakeVAE(), "x", W, H, N).result[:2]
+    o2 = run(m2, pos2, lat2, sigmas)[0]["samples"].unbind()[0]
+    check("hard_cuts with no cut lines gives the same result as hard_cuts off", torch.allclose(o1, o2))
+
+
 def test_ref_hires(model):
     W0, H0, N = 1536, 864, 22
     vid = torch.rand(N, H0, W0, 3)
@@ -1315,5 +1402,6 @@ if __name__ == "__main__":
         test_keystone(model)
         test_audio_fade(model)
         test_extend_latent(model)
+        test_hard_cuts(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)

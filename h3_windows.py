@@ -514,6 +514,62 @@ def split_timeline(prompt):
     return text.strip(), sorted(timeline, key=lambda e: e[0])
 
 
+CUT_MARK = re.compile(r"^\s*(?:\[\s*shot\s*\d*\s*\]\s*)?(?:cut\s*:\s*)?(?:hard\s+cut(?:\s+to)?\b\s*[:,\-]?\s*)?",
+                      re.IGNORECASE)
+CUT_START = re.compile(r"^\s*(?:\[\s*shot\s*\d*\s*\]|cut\s*:|hard\s+cut\b)", re.IGNORECASE)
+
+
+def is_cut(text):
+    """A timeline line that starts a new shot (hard_cuts): it begins with "cut:", "[Shot N]" or "hard cut"."""
+    return bool(CUT_START.match(text or ""))
+
+
+def shot_text(text):
+    """The line without its cut marker: the window that starts at the cut shows the new shot itself, so it is not
+    told to cut (which would make it cut again inside itself)."""
+    text = (text or "").strip()
+    if not is_cut(text):
+        return text
+    rest = CUT_MARK.sub("", text, count=1).strip()
+    return rest[:1].upper() + rest[1:] if rest else text
+
+
+def plan_shots(entries, latent_t):
+    """hard_cuts: [(first latent token of the shot, index of its first entry)] for each shot after the first.
+    A cut line's time is snapped to the nearest 17-frame block (where a window can start); cuts that land on the
+    same block, at 0 or within the last block are dropped."""
+    total = frames_for_tokens(latent_t)
+    shots, seen = [], {0}
+    for i, (s, _, text) in enumerate(entries):
+        if i == 0 or not is_cut(text):
+            continue
+        f = int(round(s * FPS / 17.0)) * 17
+        t = f // 17 * CLIP_TOKENS
+        if f <= 0 or t + 2 > latent_t - 2 or t in seen:
+            logging.warning("MiniMax H3 Long Generation: the cut at {} ({}) is not used: it lands at frame {}, at the "
+                            "start, the very end or on the same 17-frame block as another cut.".format(
+                                fmt_s(s), text[:40], f))
+            continue
+        seen.add(t)
+        shots.append((t, i))
+    return shots
+
+
+def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_frames=0, skip_tokens=0):
+    """Windows for a video of several shots: each shot is planned on its own (plan_windows) and its first window
+    starts at the cut. A shot's last window runs 2 latents (5 frames) past the cut, because a window is 5k+2
+    latents long; the next shot's first window overwrites them. Returns (windows, set of starts at a cut)."""
+    starts = [0] + [t for t, _ in shots]
+    windows, cut_at = [], set()
+    for k, s0 in enumerate(starts):
+        end = starts[k + 1] + 2 if k + 1 < len(starts) else latent_t
+        for a, b in plan_windows(end - s0, window_frames, overlap_frames, min_final_frames, skip_tokens):
+            windows.append((s0 + a, b))
+        if k > 0:
+            cut_at.add(s0)
+    return windows, cut_at
+
+
 def fmt_s(x):
     return ("%.1f" % x).rstrip("0").rstrip(".") + "s"
 
@@ -561,7 +617,7 @@ class WindowsWrapper:
                  min_final_frames=0, tile_audio="generate_once", color_match=False, tile_carry="own_tile",
                  plate=None, vae=None, plate_scale=1.0, schedule=None, image_policy="own_window", continuous=True,
                  tile_counts=None, carry_frames=0, carry_mode="guide", skip_tail=False, keystone=False,
-                 keystone_step=1, audio_fade_ticks=0):
+                 keystone_step=1, audio_fade_ticks=0, hard_cuts=False):
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
@@ -593,9 +649,23 @@ class WindowsWrapper:
         # prefix mode: the last audio_fade_ticks of the held audio are partly regenerated (mask ramping 0 -> 1), so
         # the sound joins the new part smoothly instead of switching at one tick
         self.audio_fade_ticks = audio_fade_ticks
+        # Long Generation: timeline lines starting with "cut:", "[Shot N]" or "hard cut" start a new shot; a new
+        # window starts at each cut and nothing (frames, audio, crossfade) is carried across it
+        self.hard_cuts = hard_cuts
         self.warned = set()
 
-    def generation_state(self, windows, conds, latent_t, frozen=0):
+    def cut_entries(self, guider):
+        """The timeline the cuts come from: prompt_schedule, or the [start-end] lines of the conditioning prompt."""
+        if self.schedule:
+            return self.schedule
+        for lst in guider.conds.values():
+            for c in lst:
+                src = c.get(TEXT_SOURCE)
+                if src is not None:
+                    return split_timeline(src["text"])[1]
+        return []
+
+    def generation_state(self, windows, conds, latent_t, frozen=0, shots=(), cut_at=()):
         """Long Generation node: each window's prompt is the scene plus a timeline in the window's own time
         (H3's native prompt format), and Image to Video's first/last images only in their own window."""
         sources = [c[TEXT_SOURCE] for lst in conds.values() for c in lst if c.get(TEXT_SOURCE) is not None]
@@ -611,8 +681,26 @@ class WindowsWrapper:
         for t0, tn in windows:
             f0 = frames_for_tokens(t0)
             # frames frozen at the start of the latent (Extend Video) are already made too
-            new_at[f0] = max(f0, frozen, frames_for_tokens(done) if self.carry_overlap else 0)
+            new_at[f0] = f0 if t0 in cut_at else max(f0, frozen, frames_for_tokens(done) if self.carry_overlap else 0)
             done = max(done, t0 + tn - skip)   # a skipped tail is made again by the next window
+        shot_starts = [0] + [t for t, _ in shots]
+
+        def shot_entries(entries, f0):
+            """hard_cuts: only the lines of the shot this window belongs to, the cut line moved to the shot's start
+            (where it was snapped to) and without its cut marker."""
+            if not shots or not entries:
+                return entries
+            k = max(i for i, st in enumerate(shot_starts) if frames_for_tokens(st) <= f0)
+            first = 0 if k == 0 else shots[k - 1][1]
+            last = shots[k][1] if k < len(shots) else len(entries)
+            start = frames_for_tokens(shot_starts[k]) / FPS
+            out = []
+            for i in range(first, last):
+                s0, e0, text = entries[i]
+                if k > 0 and i == first:
+                    s0 = start
+                out.append((max(s0, start), e0, shot_text(text)))
+            return out
         if frozen:
             logging.info("MiniMax H3 Long Generation: frames 0-{} are frozen (Extend Video); actions starting before "
                          "{:.2f} s are left out of the timeline.".format(frozen - 1, frozen / FPS))
@@ -621,7 +709,7 @@ class WindowsWrapper:
             key = (prompt, f0, frames)
             if key not in cache:
                 scene, timeline = split_timeline(prompt)
-                entries = self.schedule or timeline
+                entries = shot_entries(self.schedule or timeline, f0)
                 if not entries:
                     cache[key] = prompt if not self.continuous else window_prompt(prompt.strip(), [], True)
                 else:
@@ -753,6 +841,16 @@ class WindowsWrapper:
         latent_t, lat_h, lat_w, audio_t = vshape[2], vshape[3], vshape[4], ashape[-1]
         skip = CLIP_TOKENS if self.skip_tail else 0
         windows = plan_windows(latent_t, self.window_frames, self.overlap_frames, self.min_final_frames, skip)
+        cut_at, shots = set(), []
+        if self.hard_cuts and self.schedule is not None:
+            shots = plan_shots(self.cut_entries(executor.class_obj), latent_t)
+            if shots:
+                windows, cut_at = plan_shot_windows(latent_t, shots, self.window_frames, self.overlap_frames,
+                                                    self.min_final_frames, skip)
+                logging.info("MiniMax H3 Long Generation: hard cuts at {} ({} shots, {} windows); nothing is carried "
+                             "across a cut.".format(", ".join("frame {} ({:.2f} s)".format(
+                                 frames_for_tokens(t), frames_for_tokens(t) / FPS) for t, _ in shots),
+                                 len(shots) + 1, len(windows)))
         if self.tile_counts is not None:
             xs = plan_tiles_count(lat_w, self.tile_counts[0], self.tile_overlap)
             ys = plan_tiles_count(lat_h, self.tile_counts[1], self.tile_overlap)
@@ -781,8 +879,8 @@ class WindowsWrapper:
         out_v = torch.zeros(vshape, dtype=torch.float32)
         out_a = torch.zeros(ashape, dtype=torch.float32)
 
-        gen = self.generation_state(windows, base_conds, latent_t, frozen_frames(masks[0]) if masks is not None else 0) \
-            if self.schedule is not None else None
+        gen = self.generation_state(windows, base_conds, latent_t, frozen_frames(masks[0]) if masks is not None else 0,
+                                    shots, cut_at) if self.schedule is not None else None
 
         # Encode everything up front, before the DiT is loaded, one model at a time: first every plate piece
         # (video VAE), then every prompt (text encoder). Interleaving them made the two big models swap for
@@ -840,7 +938,8 @@ class WindowsWrapper:
                 a1 = audio_t if wi == len(windows) - 1 else min(audio_t, a0 + audio_ticks(frames_for_tokens(tn)))
                 carry_t = carry_s = 0
                 c_a0 = c_a1 = a0
-                if self.carry_overlap and good_t > t0:
+                cut = t0 in cut_at   # a new shot: nothing carried in, nothing crossfaded
+                if self.carry_overlap and good_t > t0 and not cut:
                     carry_t = tokens_for_frames(frames_for_tokens(good_t - t0))
                     if self.carry_frames and self.carry_mode != "prefix":
                         # only the last carry_frames of the overlap, right before the window's new frames: fewer
@@ -957,7 +1056,7 @@ class WindowsWrapper:
 
                 # the overlap that is crossfaded: up to the end of what may be built on; a skipped tail after it is
                 # simply replaced by this window's frames
-                ov_t = max(0, min(good_t, t0 + tn) - t0)
+                ov_t = 0 if cut else max(0, min(good_t, t0 + tn) - t0)
                 if ov_t > 0 and self.color_match:
                     dc = dc_offset([(win_v[:, :, :ov_t], out_v[:, :, t0:t0 + ov_t])])
                     if dc is not None:
@@ -966,14 +1065,14 @@ class WindowsWrapper:
                     fade = ease_in_out(ov_t).view(1, 1, -1, 1, 1)
                     out_v[:, :, t0:t0 + ov_t] = out_v[:, :, t0:t0 + ov_t] * (1 - fade) + win_v[:, :, :ov_t] * fade
                 out_v[:, :, t0 + ov_t:t0 + tn] = win_v[:, :, ov_t:]
-                ov_a = max(0, min(good_a, a1) - a0)
+                ov_a = 0 if cut else max(0, min(good_a, a1) - a0)
                 if ov_a > 0:
                     fade = ease_in_out(ov_a)
                     out_a[..., a0:a0 + ov_a] = out_a[..., a0:a0 + ov_a] * (1 - fade) + win_a[..., :ov_a] * fade
                 out_a[..., a0 + ov_a:a1] = win_a[..., ov_a:]
                 done_t, done_a = max(done_t, t0 + tn), max(done_a, a1)
-                if self.keystone and key_lat is None and t0 == 0:
-                    key_lat = out_v[:, :, 0:1].clone()
+                if self.keystone and (t0 == 0 and key_lat is None or cut):
+                    key_lat = out_v[:, :, t0:t0 + 1].clone()   # each shot's own first frame
                     if self.carry_mode != "prefix" or split_space:
                         logging.warning("MiniMax H3 Long Generation: keystone works with carry_mode = prefix (and no "
                                         "tiles); it is not used.")
