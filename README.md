@@ -23,6 +23,9 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 ## What's new
 
+**1.12.0**
+- Long Generation `hard_cuts`: **each shot gets only the reference pictures it uses.** A picture named in the timeline lines (`<Picture 1>` in shot 1's line) is given only to the shots whose lines name it; a picture named only in the scene text (the room, a style frame) is shared by every shot. In each shot's prompt the pictures are renumbered from `<Picture 1>`, and scene sentences about the other characters are left out. Before, every shot saw every character sheet, and H3 tended to put all of them — or copies of them — into every shot. The console lists which pictures each shot got. Reference videos and audio are not changed.
+
 **1.11.0**
 - Long Generation: new **`hard_cuts`** option for a video made of several shots (thanks to Network-Guy8 for the report, #2). Timeline lines that start with `cut:`, `[Shot N]` or `hard cut` start a new shot: a new window starts exactly there (snapped to the nearest 17-frame block), and nothing is carried across the cut — no frozen frames, no crossfade, no audio — so the new shot starts fresh instead of continuing the last one. Within a shot, windows carry on as usual. Each window is told only its own shot's lines, with the cut marker removed. Off by default. See [Several shots](#several-shots-hard_cuts).
 
@@ -395,7 +398,7 @@ For a video made of several shots, turn on **`hard_cuts`** and start each new sh
 - **Each window is told only its own shot's lines.** The cut marker is removed, so the shot's first window gets `<Picture 2> alone, smiling and waving back` from 0 s — not "hard cut to", which would make it cut again inside itself.
 - **Within a shot**, windows carry on as usual (prefix, skip_tail, keystone — the keystone is each shot's own first frame), so a long shot is still continuous. Keep `continuous_shot` on: each window is inside one shot.
 - Lines without a marker continue the current shot. Works with `prompt_schedule` and with a timeline in the prompt box.
-- Reference images are shared by all shots: describe who is in each shot clearly (`<Picture 2> alone`), as H3 may still bring in a character it was given.
+- **Each shot gets only the pictures it uses:** a picture named in a shot's lines goes to that shot only; a picture named only in the scene paragraph (e.g. `<Picture 4>` the room) goes to every shot. So name each shot's characters in its own lines, and keep the scene paragraph about the place: then a close-up of the father is not handed the mother's and the son's sheets, and they do not show up in it. In each shot's prompt the pictures are renumbered from `<Picture 1>` (the console shows the prompts), and scene sentences about pictures that shot does not get are left out.
 
 ### Settings
 
@@ -413,7 +416,7 @@ For a video made of several shots, turn on **`hard_cuts`** and start each new sh
 | `keystone` | Off by default; `carry_mode` = prefix. Against the slow drift of colour, light and sharpness over many windows: every later window is shown window 1's first frame (the only frame made before any drift) in place of its own first frame. The window's real frames are kept in the result; only what the model looks at changes. |
 | `keystone_step` | From which sampling step (0 = first) the keystone is shown. The steps before let each window set its own pose. `1` for 4–8 step LoRAs, about a quarter of the steps otherwise. |
 | `audio_fade_frames` | `0` = off; `carry_mode` = prefix. The last frames of the carried audio are partly regenerated, more toward the join, so the sound hands over smoothly. `7` (about 0.3 s) if you hear a pop or jump at window joins. |
-| `hard_cuts` | Off by default. For a video of several shots: timeline lines starting with `cut:`, `[Shot N]` or `hard cut` start a new shot, with a new window at the cut and nothing carried across it. See [Several shots](#several-shots-hard_cuts). |
+| `hard_cuts` | Off by default. For a video of several shots: timeline lines starting with `cut:`, `[Shot N]` or `hard cut` start a new shot, with a new window at the cut and nothing carried across it, and each shot gets only the reference pictures its lines name (plus those named only in the scene). See [Several shots](#several-shots-hard_cuts). |
 
 There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 

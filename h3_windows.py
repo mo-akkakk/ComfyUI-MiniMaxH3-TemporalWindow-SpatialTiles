@@ -383,8 +383,10 @@ def piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, cache, gen
             imgs = [im for im, fi in zip(imgs, at) if fi is None or f0 <= fi < f0 + frames]
         cond = clip.encode_from_tokens_scheduled(clip.tokenize(text, images=imgs))
         return cond[0][0], cond[0][1].get("minimax_token_tags")
+    keep = gen["pictures"](f0) if gen is not None and gen.get("pictures") else None
+    src_items = source["items"] if keep is None else keep_image_refs(source["items"], set(keep), lambda it: it["type"])
     items = []
-    for it in source["items"]:
+    for it in src_items:
         it = dict(it)
         if it["type"] == "video":
             ts = it.get("timestamps") or [i / 2.0 for i in range(it["data"].shape[0])]
@@ -436,6 +438,9 @@ def piece_conds(conds, k0, k1, ys, xs, lat_h, lat_w, crop_images, carry, warned,
         for c in lst:
             c = c.copy()
             refs = c.get("minimax_refs")
+            keep = gen["pictures"](f0) if gen is not None and gen.get("pictures") and c.get(TEXT_SOURCE) is not None else None
+            if refs and keep is not None:
+                refs = keep_image_refs(refs, set(keep), lambda b: b.get("kind"))
             if refs:
                 orig = refs
                 refs = window_refs(refs, k0, k1)
@@ -553,6 +558,51 @@ def plan_shots(entries, latent_t):
         seen.add(t)
         shots.append((t, i))
     return shots
+
+
+PICTURE_TAG = re.compile(r"<\s*Picture\s+(\d+)\s*>", re.IGNORECASE)
+
+
+def shot_pictures(entries, shots):
+    """hard_cuts: which <Picture N> each shot may use. A picture named in the timeline lines belongs to the shots
+    whose lines name it; a picture named only in the scene text (e.g. the room) is shared by every shot.
+    Returns ([set of picture numbers named in each shot's lines], set named in any line)."""
+    starts = [0] + [i for _, i in shots] + [len(entries)]
+    per_shot = []
+    for k in range(len(starts) - 1):
+        nums = set()
+        for _, _, text in entries[starts[k]:starts[k + 1]]:
+            nums |= {int(n) for n in PICTURE_TAG.findall(text)}
+        per_shot.append(nums)
+    return per_shot, set().union(*per_shot) if per_shot else set()
+
+
+def renumber_pictures(text, keep):
+    """Text for a shot that is given only the pictures in `keep` (sorted old numbers): every <Picture N> is
+    renumbered to its place among them, and every scene sentence that names a dropped picture is left out."""
+    new_num = {old: i + 1 for i, old in enumerate(keep)}
+    out_lines = []
+    for line in text.split("\n"):
+        parts = re.split(r"(?<=[.!?])\s+", line)
+        parts = [p for p in parts if all(int(n) in new_num for n in PICTURE_TAG.findall(p))]
+        out_lines.append(" ".join(parts))
+    text = "\n".join(out_lines)
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
+    return PICTURE_TAG.sub(lambda m: "<Picture {}>".format(new_num[int(m.group(1))]), text).strip()
+
+
+def keep_image_refs(seq, keep, kind_of):
+    """Keep only the image references whose number (1-based, counted among images) is in `keep`; videos and audio
+    are kept as they are."""
+    out, n = [], 0
+    for x in seq:
+        if kind_of(x) == "image":
+            n += 1
+            if n not in keep:
+                continue
+        out.append(x)
+    return out
 
 
 def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_frames=0, skip_tokens=0):
@@ -684,13 +734,32 @@ class WindowsWrapper:
             new_at[f0] = f0 if t0 in cut_at else max(f0, frozen, frames_for_tokens(done) if self.carry_overlap else 0)
             done = max(done, t0 + tn - skip)   # a skipped tail is made again by the next window
         shot_starts = [0] + [t for t, _ in shots]
+        pics = None
+        if shots:
+            ents = self.schedule or (split_timeline(sources[0]["text"])[1] if sources else [])
+            n_img = max([sum(1 for it in (src.get("items") or []) if it["type"] == "image") for src in sources] or [0])
+            per_shot, named = shot_pictures(ents, shots)
+            shared = {n for n in range(1, n_img + 1) if n not in named}
+            pics = [sorted((p | shared) & set(range(1, n_img + 1))) for p in per_shot]
+            if n_img and any(len(p) < n_img for p in pics):
+                logging.info("MiniMax H3 Long Generation: each shot gets only the pictures its lines name (plus "
+                             "those named only in the scene): {}.".format("; ".join(
+                                 "shot {}: {}".format(k + 1, ", ".join("<Picture {}>".format(n) for n in p) or "none")
+                                 for k, p in enumerate(pics))))
+
+        def shot_of(f0):
+            return max(i for i, st in enumerate(shot_starts) if frames_for_tokens(st) <= f0)
+
+        def window_pictures(f0):
+            """hard_cuts: the (old) picture numbers this window's shot is given, or None for all."""
+            return pics[shot_of(f0)] if pics is not None else None
 
         def shot_entries(entries, f0):
             """hard_cuts: only the lines of the shot this window belongs to, the cut line moved to the shot's start
             (where it was snapped to) and without its cut marker."""
             if not shots or not entries:
                 return entries
-            k = max(i for i, st in enumerate(shot_starts) if frames_for_tokens(st) <= f0)
+            k = shot_of(f0)
             first = 0 if k == 0 else shots[k - 1][1]
             last = shots[k][1] if k < len(shots) else len(entries)
             start = frames_for_tokens(shot_starts[k]) / FPS
@@ -715,6 +784,9 @@ class WindowsWrapper:
                 else:
                     cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, (f0 + frames) / FPS,
                                                                           new_at.get(f0, f0) / FPS), self.continuous)
+                keep = window_pictures(f0)
+                if keep is not None:
+                    cache[key] = renumber_pictures(cache[key], keep)
             return cache[key]
 
         for k, (t0, tn) in enumerate(windows):
@@ -729,7 +801,7 @@ class WindowsWrapper:
                 if src is not None and src.get("images") is not None:
                     kfi = {kf["resolved_frame_index"] for kf in (c.get("minimax_keyframes") or [])}
                     img_at[id(src)] = image_frames(len(src["images"]), kfi, total)
-        return {"compose": compose, "image_frames": img_at, "policy": self.image_policy}
+        return {"compose": compose, "image_frames": img_at, "policy": self.image_policy, "pictures": window_pictures}
 
     @staticmethod
     def prefix_window(lat_w, lat_a, mask_w, mask_a, c_lat, c_audio, a_off, device, fade=0):

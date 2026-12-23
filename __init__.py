@@ -186,7 +186,9 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                  tooltip="For a video of several shots. A timeline line that starts with \"cut:\", \"[Shot N]\" or "
                                          "\"hard cut\" starts a new shot: a new window starts there (snapped to the nearest 17-frame "
                                          "block) and nothing is carried across the cut, so the new shot starts fresh. Within a shot, "
-                                         "windows carry on as usual. Each window is told only its own shot's lines."),
+                                         "windows carry on as usual. Each window is told only its own shot's lines, and each "
+                                         "shot gets only the reference pictures its lines name (plus those named only in the "
+                                         "scene text, e.g. the room)."),
             ],
             outputs=[io.Model.Output(), io.Clip.Output()],
         )

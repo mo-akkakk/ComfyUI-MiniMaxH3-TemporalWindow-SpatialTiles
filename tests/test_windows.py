@@ -1318,6 +1318,63 @@ def test_hard_cuts(model):
     check("hard_cuts with no cut lines gives the same result as hard_cuts off", torch.allclose(o1, o2))
 
 
+def test_hard_cuts_refs(model):
+    """hard_cuts: each shot gets only the pictures its lines name, plus those named only in the scene."""
+    W, H, N = 384, 256, 175
+    imgs = [torch.full((1, 128, 192, 3), v) for v in (0.1, 0.4, 0.7, 0.9)]   # father, mother, son, room
+    prompt = ("<Picture 1> is the father. <Picture 2> is the mother. <Picture 3> is the son. <Picture 4> is the room, "
+              "the same in every shot.\n\nThe room from <Picture 4> at night. Every shot is a close-up of one person.\n"
+              "[0s-2.8s] [Shot 1] Close-up of the father from <Picture 1>. He sighs.\n"
+              "[2.8s-5s] [Shot 2] Hard cut to a close-up of the mother from <Picture 2>. She answers.\n"
+              "[5s-7.3s] [Shot 3] Hard cut to a wide shot of <Picture 3> and <Picture 1> at the table.")
+    log = []
+    m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule="", continuous_shot=True, window_frames=124,
+        short_final_window=False, min_final_window_frames=22, carry_mode="prefix", carry_prefix_frames=22,
+        overlap_frames=39, first_last_images="own_window", hard_cuts=True, clip=GenClip(log)).result
+    pos, lat = h3.MiniMaxH3ReferenceToVideo.execute(c, prompt, W, H, N, "match", FakeVAE(), None,
+        {"ref_image_%d" % i: im for i, im in enumerate(imgs)}, None, None, None).result[:2]
+    full = pos[0][1]["minimax_refs"]
+    seen = []
+    orig_pc = hw.piece_conds
+
+    def spy(conds, k0, k1, *a, **kw):
+        out = orig_pc(conds, k0, k1, *a, **kw)
+        if kw.get("text", True):
+            seen.append((k0, [b["latent"] for b in out["positive"][0].get("minimax_refs") or []]))
+        return out
+    hw.piece_conds = spy
+    n0 = len(log)
+    try:
+        run(m, pos, lat, comfy.samplers.calculate_sigmas(m.get_model_object("model_sampling"), "simple", 2))
+    finally:
+        hw.piece_conds = orig_pc
+    texts = [e[0] for e in log[n0:]]
+    items = [e[2] for e in log[n0:]]
+    want = [[1, 4], [2, 4], [1, 3, 4]]
+    ok = len(texts) == 3 and len(full) == 4
+    for k in range(3):
+        keep = want[k]
+        ok &= len(items[k]) == len(keep) and all(torch.equal(items[k][j]["data"], log[0][2][n - 1]["data"])
+                                                   for j, n in enumerate(keep)) if len(log[0][2]) == 4 else True
+        blocks = [b for k0, b in seen if b is not None]
+        ok &= len(seen) >= 3
+        tags = sorted({int(n) for n in hw.PICTURE_TAG.findall(texts[k])})
+        ok &= tags == list(range(1, len(keep) + 1))
+    ok &= "the father" in texts[0] and "the mother" not in texts[0] and "the son" not in texts[0]
+    ok &= "<Picture 2> is the room" in texts[0] and "the mother from <Picture 1>" in texts[1]
+    ok &= "<Picture 1> and <Picture 2>" not in texts[2] and "<Picture 2> and <Picture 1> at the table" in texts[2]
+    by_window = {}
+    for k0, b in seen:
+        by_window.setdefault(k0, b)
+    starts = sorted(by_window)
+    for k, k0 in enumerate(starts[:3]):
+        b = by_window[k0]
+        ok &= len(b) == len(want[k]) and all(torch.equal(b[j], full[n - 1]["latent"]) for j, n in enumerate(want[k]))
+    check("hard_cuts references: shot 1 gets pictures 1+4, shot 2 gets 2+4, shot 3 gets 1+3+4 (the room is shared), "
+          "renumbered from <Picture 1> in each shot's prompt, other characters' sentences left out", bool(ok))
+    print("    shot prompts:", [t.split("\n")[0][:90] for t in texts])
+
+
 def test_ref_hires(model):
     W0, H0, N = 1536, 864, 22
     vid = torch.rand(N, H0, W0, 3)
@@ -1403,5 +1460,6 @@ if __name__ == "__main__":
         test_audio_fade(model)
         test_extend_latent(model)
         test_hard_cuts(model)
+        test_hard_cuts_refs(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)
