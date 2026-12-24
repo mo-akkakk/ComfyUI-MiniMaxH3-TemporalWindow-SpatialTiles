@@ -2,7 +2,7 @@ from comfy_api.latest import ComfyExtension, io
 
 import logging
 
-from .h3_extend import POSITIONS, freeze_clip
+from .h3_extend import MAX_EXTRA_CLIPS, POSITIONS, freeze_clips
 from .h3_guides import apply_until, keyframe_counts, tag_new_keyframes
 from .h3_refs import BigVideoVAE, set_video_block_sizes
 from .h3_windows import WindowsWrapper, apply, audio_ticks, parse_schedule, recording_clip
@@ -189,6 +189,13 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                          "windows carry on as usual. Each window is told only its own shot's lines, and each "
                                          "shot gets only the reference pictures its lines name (plus those named only in the "
                                          "scene text, e.g. the room)."),
+                io.Boolean.Input("auto_windows", default=False,
+                                 tooltip="Windows follow the timeline: each line gets a window of its own, as long as that "
+                                         "line (plus the frames carried in), so a short action gets a short window and every "
+                                         "action or sentence is made whole inside one window. window_frames becomes the "
+                                         "longest window: a longer line is split into windows of that length plus a shorter "
+                                         "one for the rest. Windows still carry on from each other as usual. A line under "
+                                         "about 17 frames joins the next one."),
             ],
             outputs=[io.Model.Output(), io.Clip.Output()],
         )
@@ -196,7 +203,8 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
     @classmethod
     def execute(cls, model, prompt_schedule, continuous_shot, window_frames, short_final_window, min_final_window_frames,
                 carry_mode, carry_prefix_frames, overlap_frames, first_last_images="own_window", skip_tail=False,
-                keystone=False, keystone_step=1, audio_fade_frames=0, hard_cuts=False, clip=None) -> io.NodeOutput:
+                keystone=False, keystone_step=1, audio_fade_frames=0, hard_cuts=False, auto_windows=False,
+                clip=None) -> io.NodeOutput:
         if carry_mode == "prefix":
             if carry_prefix_frames >= window_frames:
                 raise ValueError("Minimax H3 Long Generation: carry_prefix_frames ({}) must be less than window_frames ({}), "
@@ -211,7 +219,7 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                  continuous=continuous_shot, carry_frames=carry, carry_mode=mode, skip_tail=skip_tail,
                                  keystone=keystone, keystone_step=keystone_step,
                                  audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0,
-                                 hard_cuts=hard_cuts)
+                                 hard_cuts=hard_cuts, auto_windows=auto_windows)
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
 
 
@@ -515,6 +523,23 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
                 io.Int.Input("frame_idx", default=0, min=0, max=100000, step=17,
                              tooltip="position = custom: the frame where the clip starts. Clips start on H3's 17-frame "
                                      "blocks, so it steps 0, 17, 34, 51..."),
+                io.Autogrow.Input("videos", optional=True, template=io.Autogrow.TemplateNames(
+                    input=io.Image.Input("video", optional=True,
+                                         tooltip="Another clip to freeze, with its own position and frame_idx. Connect one "
+                                                 "and the next slot appears."),
+                    names=["video_{}".format(k) for k in range(2, MAX_EXTRA_CLIPS + 2)], min=1)),
+                io.Autogrow.Input("audios", optional=True, template=io.Autogrow.TemplateNames(
+                    input=io.Audio.Input("audio", optional=True,
+                                         tooltip="The audio of the clip with the same number (audio_2 goes with video_2)."),
+                    names=["audio_{}".format(k) for k in range(2, MAX_EXTRA_CLIPS + 2)], min=1)),
+            ] + [
+                io.Combo.Input("position_{}".format(k), options=list(POSITIONS), default=POSITIONS[2],
+                               tooltip="Where video_{} goes: start, end, or custom (it starts at frame_idx_{}).".format(k, k))
+                for k in range(2, MAX_EXTRA_CLIPS + 2)
+            ] + [
+                io.Int.Input("frame_idx_{}".format(k), default=0, min=0, max=100000, step=17,
+                             tooltip="position_{} = custom: the frame where video_{} starts (0, 17, 34...).".format(k, k))
+                for k in range(2, MAX_EXTRA_CLIPS + 2)
             ],
             outputs=[
                 io.Latent.Output(display_name="latent"),
@@ -525,9 +550,25 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
 
     @classmethod
     def execute(cls, latent, vae, video=None, audio=None, audio_vae=None, position=POSITIONS[0], frame_idx=0,
-                clip_latent=None) -> io.NodeOutput:
-        out, n, start = freeze_clip(latent, vae, video, audio, audio_vae, position, frame_idx, clip_latent)
-        return io.NodeOutput(out, n, start)
+                clip_latent=None, videos=None, audios=None, **more) -> io.NodeOutput:
+        clips = []
+        if video is not None or clip_latent is not None:
+            clips.append({"name": "the clip" if not videos else "clip 1", "video": video, "latent": clip_latent,
+                          "audio": audio, "position": position, "frame_idx": frame_idx})
+        for k in range(2, MAX_EXTRA_CLIPS + 2):
+            v = (videos or {}).get("video_{}".format(k))
+            a = (audios or {}).get("audio_{}".format(k))
+            if v is None:
+                if a is not None:
+                    logging.warning("Minimax H3 Extend Video: audio_{} has no video_{}; it is not used.".format(k, k))
+                continue
+            clips.append({"name": "video_{}".format(k), "video": v, "audio": a,
+                          "position": more.get("position_{}".format(k), POSITIONS[2]),
+                          "frame_idx": more.get("frame_idx_{}".format(k), 0)})
+        if not clips:
+            raise ValueError("Minimax H3 Extend Video: connect a clip to video (frames) or clip_latent (an H3 latent).")
+        out, placed = freeze_clips(latent, vae, clips, audio_vae)
+        return io.NodeOutput(out, placed[0][2], placed[0][1])
 
 
 class MiniMaxH3WindowExtension(ComfyExtension):

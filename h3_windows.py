@@ -605,7 +605,42 @@ def keep_image_refs(seq, keep, kind_of):
     return out
 
 
-def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_frames=0, skip_tokens=0):
+def auto_ends(line_frames, latent_t):
+    """auto_windows: where each window ends, in latents, so that each timeline line gets a window of its own: a
+    window ends at the last valid window end (17k+5 frames, 5k+2 latents) before the next line starts, so that line
+    starts in the next window's new frames. line_frames: first frame of every line after the first."""
+    ends = []
+    for f in sorted(line_frames):
+        if f < 5:
+            continue
+        e = (f - 5) // 17 * CLIP_TOKENS + 2
+        if e < latent_t - 2 and (not ends or e > ends[-1]):
+            ends.append(e)
+    return ends + [latent_t]
+
+
+def plan_auto_windows(latent_t, line_frames, window_frames, overlap_frames, skip_tokens=0):
+    """auto_windows: one window per timeline line, as long as the line (plus the frames carried in): a short line
+    gets a short window. A line longer than window_frames is split into window_frames windows plus a shorter one
+    for what is left. A line too short for a window of its own (under about 17 frames) joins the next one."""
+    win = tokens_for_frames(window_frames) if window_frames > 0 else latent_t
+    ov = tokens_for_frames(overlap_frames)
+    windows, good = [], 0
+    for e in auto_ends(line_frames, latent_t):
+        start = 0 if not windows else max(windows[-1][0] + CLIP_TOKENS, (good - ov) // CLIP_TOKENS * CLIP_TOKENS)
+        if e - start < CLIP_TOKENS + 2 or e <= good:
+            continue                                   # nothing new to make: this line joins the next one
+        if e - start <= win:
+            windows.append((start, e - start))
+        else:
+            sub = plan_windows(e - start, window_frames, overlap_frames, 22, skip_tokens)
+            windows += [(start + a, b) for a, b in sub]
+        good = e - (skip_tokens if e < latent_t else 0)
+    return windows
+
+
+def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_frames=0, skip_tokens=0,
+                      auto_lines=None):
     """Windows for a video of several shots: each shot is planned on its own (plan_windows) and its first window
     starts at the cut. A shot's last window runs 2 latents (5 frames) past the cut, because a window is 5k+2
     latents long; the next shot's first window overwrites them. Returns (windows, set of starts at a cut)."""
@@ -613,7 +648,13 @@ def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_
     windows, cut_at = [], set()
     for k, s0 in enumerate(starts):
         end = starts[k + 1] + 2 if k + 1 < len(starts) else latent_t
-        for a, b in plan_windows(end - s0, window_frames, overlap_frames, min_final_frames, skip_tokens):
+        if auto_lines is not None:
+            f0 = frames_for_tokens(s0)
+            lines = [f - f0 for f in auto_lines if f0 < f < frames_for_tokens(end)]
+            seg = plan_auto_windows(end - s0, lines, window_frames, overlap_frames, skip_tokens)
+        else:
+            seg = plan_windows(end - s0, window_frames, overlap_frames, min_final_frames, skip_tokens)
+        for a, b in seg:
             windows.append((s0 + a, b))
         if k > 0:
             cut_at.add(s0)
@@ -667,7 +708,7 @@ class WindowsWrapper:
                  min_final_frames=0, tile_audio="generate_once", color_match=False, tile_carry="own_tile",
                  plate=None, vae=None, plate_scale=1.0, schedule=None, image_policy="own_window", continuous=True,
                  tile_counts=None, carry_frames=0, carry_mode="guide", skip_tail=False, keystone=False,
-                 keystone_step=1, audio_fade_ticks=0, hard_cuts=False):
+                 keystone_step=1, audio_fade_ticks=0, hard_cuts=False, auto_windows=False):
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
@@ -702,6 +743,8 @@ class WindowsWrapper:
         # Long Generation: timeline lines starting with "cut:", "[Shot N]" or "hard cut" start a new shot; a new
         # window starts at each cut and nothing (frames, audio, crossfade) is carried across it
         self.hard_cuts = hard_cuts
+        # Long Generation: one window per timeline line, as long as that line (window_frames = the longest window)
+        self.auto_windows = auto_windows
         self.warned = set()
 
     def cut_entries(self, guider):
@@ -914,11 +957,19 @@ class WindowsWrapper:
         skip = CLIP_TOKENS if self.skip_tail else 0
         windows = plan_windows(latent_t, self.window_frames, self.overlap_frames, self.min_final_frames, skip)
         cut_at, shots = set(), []
+        auto_lines = None
+        if self.auto_windows and self.schedule is not None:
+            ents = self.cut_entries(executor.class_obj)
+            auto_lines = [int(round(s0 * FPS)) for s0, _, _ in ents[1:]]
+            if ents:
+                windows = plan_auto_windows(latent_t, auto_lines, self.window_frames, self.overlap_frames, skip)
+                logging.info("MiniMax H3 Long Generation: auto windows, one per timeline line: {}.".format(", ".join(
+                    "{}-{}".format(frames_for_tokens(a), frames_for_tokens(a + b) - 1) for a, b in windows)))
         if self.hard_cuts and self.schedule is not None:
             shots = plan_shots(self.cut_entries(executor.class_obj), latent_t)
             if shots:
                 windows, cut_at = plan_shot_windows(latent_t, shots, self.window_frames, self.overlap_frames,
-                                                    self.min_final_frames, skip)
+                                                    self.min_final_frames, skip, auto_lines)
                 logging.info("MiniMax H3 Long Generation: hard cuts at {} ({} shots, {} windows); nothing is carried "
                              "across a cut.".format(", ".join("frame {} ({:.2f} s)".format(
                                  frames_for_tokens(t), frames_for_tokens(t) / FPS) for t, _ in shots),

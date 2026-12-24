@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.dirname(PACK))
 pack = importlib.import_module(os.path.basename(PACK))
 hw = importlib.import_module(os.path.basename(PACK) + ".h3_windows")
 hg = importlib.import_module(os.path.basename(PACK) + ".h3_guides")
+pack_ext = importlib.import_module(os.path.basename(PACK) + ".h3_extend")
 
 TEXT_DIM = 64
 FAILS = []
@@ -879,9 +880,9 @@ def test_long_generation_prefix(model):
     ok = w.carry_mode == "prefix" and w.overlap_frames == 39 and w.carry_overlap
     ok &= names == ["model", "clip", "prompt_schedule", "continuous_shot", "window_frames", "short_final_window",
                     "min_final_window_frames", "carry_mode", "carry_prefix_frames", "overlap_frames", "first_last_images",
-                    "skip_tail", "keystone", "keystone_step", "audio_fade_frames", "hard_cuts"]
+                    "skip_tail", "keystone", "keystone_step", "audio_fade_frames", "hard_cuts", "auto_windows"]
     ok &= dflt["skip_tail"] is False and dflt["keystone"] is False and dflt["audio_fade_frames"] == 0
-    ok &= dflt["hard_cuts"] is False
+    ok &= dflt["hard_cuts"] is False and dflt["auto_windows"] is False
     ok &= dflt["carry_mode"] == "prefix" and dflt["carry_prefix_frames"] == 39
     check("long generation: settings in the new order, no carry_overlap switch (always on), prefix 39 by default", bool(ok))
 
@@ -1217,7 +1218,7 @@ def test_extend_latent(model):
     # a longer latent keeps the seam side in whole 17-frame blocks
     cv2 = torch.randn(1, cv.shape[1], hw.tokens_for_frames(73) + 3, H // 16, W // 16)
     lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), None, None, None, S, 0, {"samples": cv2}).result
-    ok = n == 73 and torch.equal(lat2["samples"].unbind()[0][:, :, :v_t], cv2[:, :, :v_t])
+    ok = n == 85 and torch.equal(lat2["samples"].unbind()[0][:, :, :v_t + 3], cv2)   # 25 latents = 85 frames (17k)
     bad = 0
     for args in (dict(clip=None), dict(clip={"samples": torch.randn(1, cv.shape[1], v_t, H // 16 + 2, W // 16)})):
         try:
@@ -1375,6 +1376,93 @@ def test_hard_cuts_refs(model):
     print("    shot prompts:", [t.split("\n")[0][:90] for t in texts])
 
 
+def test_auto_windows(model):
+    # lines at 0, 3 s, 4 s (1 s line), 4.4 s (too short: joins the next), 9 s (long: 9-20 s); 481 frames, max 124
+    T = hw.tokens_for_frames(481)
+    lines = [72, 96, 106, 216]
+    w = hw.plan_auto_windows(T, lines, 124, 22)
+    ends = [hw.frames_for_tokens(a + b) for a, b in w]
+    ok = w[0][0] == 0 and w[-1][0] + w[-1][1] == T and all(a % 5 == 0 for a, _ in w)
+    ok &= all(b <= hw.tokens_for_frames(124) for _, b in w)
+    for f in lines:
+        # every line starts in the new frames of exactly one window (after the previous window's end)
+        holders = [k for k, (a, b) in enumerate(w) if (ends[k - 1] if k else 0) <= f < ends[k]]
+        ok &= len(holders) == 1
+    ok &= ends[0] <= 72 and ends[0] > 50          # window 1 is the first line only (0-3 s)
+    ok &= sum(1 for e in ends if e > 216) >= 2    # the 9-20 s line is split into windows
+    ok &= not any(96 <= hw.frames_for_tokens(a) and e <= 106 for (a, _), e in zip(w, ends))   # 4.0-4.4 s has no own window
+    check("auto_windows planning: one window per line, short lines get short windows, a line longer than "
+          "window_frames is split, a line under 17 frames joins the next: {}".format(
+              [(hw.frames_for_tokens(a), e - 1) for (a, _), e in zip(w, ends)]), ok)
+    # through the node: each window is told its own line
+    W, H, N = 384, 256, 243
+    sched = "0s: he walks in\n2.5s: he sits down\n4s: he looks out of the window\n8s: he waves"
+    log = []
+    m, c = pack.MiniMaxH3LongGeneration.execute(model, prompt_schedule=sched, continuous_shot=True, window_frames=124,
+        short_final_window=False, min_final_window_frames=22, carry_mode="prefix", carry_prefix_frames=22,
+        overlap_frames=39, first_last_images="own_window", auto_windows=True, clip=GenClip(log)).result
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), "A street.", W, H, N).result[:2]
+    n0 = len(log)
+    out, pieces = sample_pieces(m, pos, lat, comfy.samplers.calculate_sigmas(m.get_model_object("model_sampling"), "simple", 2))
+    texts = [e[0] for e in log[n0:]]
+    acts = ["walks in", "sits down", "looks out", "waves"]
+    told = [[a for a in acts if a in t] for t in texts]
+    ok = len(pieces) == len(texts) == 4 and told == [[a] for a in acts] and bool(torch.isfinite(out[0]).all())
+    for p_ in pieces[1:]:
+        ok &= p_["mask"] is not None and bool((p_["mask"][0][:, :, :hw.tokens_for_frames(22)] == 0).all())
+    check("auto_windows through Long Generation: 4 lines -> 4 windows, each told its own line, carrying on as usual: "
+          "{}".format(told), bool(ok))
+
+
+def test_extend_multi(model):
+    W, H, N = 384, 256, 243
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    S, E, C = pack.POSITIONS
+    a = torch.rand(39, H, W, 3)
+    b = torch.rand(56, H, W, 3)
+    cc = torch.rand(36, H, W, 3)                    # 36 -> 34 frames (17k): 10 latents
+    aud = lambda sec: {"waveform": torch.rand(1, 2, int(32000 * sec)), "sample_rate": 32000}
+    a_a, a_b = aud(39 / 24), aud(56 / 24)
+    lat2, n, s0 = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), a, a_a, FakeAudioVAE(), S, 0, None,
+        {"video_2": b, "video_3": cc}, {"audio_2": a_b}, position_2=E, position_3=C, frame_idx_3=85).result
+    v, au = lat2["samples"].unbind()
+    mv, ma = lat2["noise_mask"].unbind()
+    T = v.shape[2]
+    ok = n == 39 and s0 == 0
+    spans = [(0, 39, a), (243 - 56, 56, b), (85, 34, cc)]
+    for f0, nn, clip in spans:
+        t0 = f0 // 17 * 5
+        tk = pack_ext.clip_tokens(nn)
+        want = pack_ext.encode_clip(FakeVAE(), clip[-nn:] if f0 == 0 else clip[:nn], nn)
+        ok &= torch.equal(v[:, :, t0:t0 + tk], want[:, :, :tk]) and float(mv[:, :, t0:t0 + tk].max()) == 0
+    ok &= float(mv.sum()) == mv[0, 0].numel() - (12 + 17 + 10) * mv.shape[-1] * mv.shape[-2]
+    ok &= pack_ext.clip_tokens(34) == 10 and pack_ext.snap_frames(36) == 34 and pack_ext.snap_frames(36, True) == 22
+    # the 17k encode: padded with 5 copies of the last frame, cut to its own 5k latents
+    full = FakeVAE().encode(torch.cat([cc[:34], cc[33:34].expand(5, -1, -1, -1)], 0))
+    ok &= torch.equal(pack_ext.encode_clip(FakeVAE(), cc[:34], 34), full[:, :, :10])
+    # audio: clip 1 and video_2 frozen at their places, video_3 (no audio) generated
+    a1 = hw.audio_ticks(39)
+    b0, b1 = hw.audio_ticks(243 - 56), hw.audio_ticks(243)
+    ok &= float(ma[..., :a1].max()) == 0 and float(ma[..., b0:b1].max()) == 0
+    ok &= float(ma[..., hw.audio_ticks(85):hw.audio_ticks(119)].min()) == 1
+    out = run(model, pos, lat2, comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2))[0]["samples"].unbind()
+    for f0, nn, _ in spans:
+        t0, tk = f0 // 17 * 5, pack_ext.clip_tokens(nn)
+        ok &= torch.allclose(out[0][:, :, t0:t0 + tk].float(), v[:, :, t0:t0 + tk].float(), atol=1e-4)
+    check("Extend Video, 3 clips: clip 1 at the start, video_2 at the end (with its audio), video_3 at frame 85 "
+          "(36 frames -> 34, a 17k clip); all frozen through a sampler, the gaps generated", bool(ok))
+    bad = 0
+    for kw in (dict(position_2=C, frame_idx_2=17), dict(position_2=S)):
+        try:
+            pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), a, None, None, S, 0, None, {"video_2": b}, None, **kw)
+        except ValueError as e:
+            bad += "overlaps" in str(e)
+    two_start = pack.MiniMaxH3ExtendVideo.execute(lat, FakeVAE(), None, None, None, S, 0, None,
+                                                  {"video_2": b}, None, position_2=E).result
+    check("Extend Video, several clips: overlapping clips are refused (custom or both at start); a video_2 alone works",
+          bad == 2 and two_start[2] == 243 - 56)
+
+
 def test_ref_hires(model):
     W0, H0, N = 1536, 864, 22
     vid = torch.rand(N, H0, W0, 3)
@@ -1461,5 +1549,7 @@ if __name__ == "__main__":
         test_extend_latent(model)
         test_hard_cuts(model)
         test_hard_cuts_refs(model)
+        test_auto_windows(model)
+        test_extend_multi(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)
