@@ -35,6 +35,7 @@ import comfy.samplers
 import comfy.utils
 from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
 
+from . import h3_memory
 from .h3_guides import current_step
 
 WRAPPER_KEY = "minimax_h3_windows"
@@ -368,9 +369,10 @@ def tile_keyframes(keyframes, ys, xs):
     return out
 
 
-def piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, cache, gen=None):
+def piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, cache, gen=None, mem=None):
     """Re-encode the prompt for one piece: <Video N> trimmed to the window (timestamps from 0), cropped to the tile.
-    With gen (Long Generation node): the window's scheduled prompt text, and Image to Video images only in their window."""
+    With gen (Long Generation node): the window's scheduled prompt text, and Image to Video images only in their window.
+    mem (Long Generation memory): earlier stills and voices added after the window's own references."""
     t0, t1 = f0 / FPS, (f0 + frames) / FPS
     text = source["text"]
     if gen is not None:
@@ -381,6 +383,8 @@ def piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, cache, gen
         at = gen["image_frames"].get(id(source)) if gen is not None else None
         if at is not None and gen["policy"] == "own_window":
             imgs = [im for im, fi in zip(imgs, at) if fi is None or f0 <= fi < f0 + frames]
+        if mem is not None and mem.in_text:
+            return encode_with_memory(clip, text, [{"type": "image", "data": im} for im in imgs], mem)
         cond = clip.encode_from_tokens_scheduled(clip.tokenize(text, images=imgs))
         return cond[0][0], cond[0][1].get("minimax_token_tags")
     keep = gen["pictures"](f0) if gen is not None and gen.get("pictures") else None
@@ -398,6 +402,16 @@ def piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, cache, gen
         elif it["type"] == "image" and ys is not None and crop_images:
             it["data"] = crop_pixels(it["data"], ys, xs, lat_h, lat_w)
         items.append(it)
+    if mem is not None and mem.in_text:
+        return encode_with_memory(clip, text, items, mem)
+    cond = clip.encode_from_tokens_scheduled(clip.tokenize(text, minimax_ref_items=items))
+    return cond[0][0], cond[0][1].get("minimax_token_tags")
+
+
+def encode_with_memory(clip, text, items, mem):
+    items, first_pic, first_aud = mem.items(items)
+    text = h3_memory.add_text(text, h3_memory.memory_text(first_pic, len(mem.pixels), first_aud, [v[0] for v in mem.voices]))
+    logging.info("MiniMax H3 Long Generation: prompt with memory:\n{}".format(text))
     cond = clip.encode_from_tokens_scheduled(clip.tokenize(text, minimax_ref_items=items))
     return cond[0][0], cond[0][1].get("minimax_token_tags")
 
@@ -429,7 +443,7 @@ def plate_refs(orig, refs, k0, k1, ys, xs, lat_h, lat_w, plate, warned, cache):
 
 
 def piece_conds(conds, k0, k1, ys, xs, lat_h, lat_w, crop_images, carry, warned, text_cache, plate=None, gen=None,
-                text=True):
+                text=True, mem=None):
     out = {}
     split_space = ys is not None
     f0, frames = frames_for_tokens(k0), frames_for_tokens(k1) - frames_for_tokens(k0)
@@ -448,6 +462,9 @@ def piece_conds(conds, k0, k1, ys, xs, lat_h, lat_w, crop_images, carry, warned,
                 if split_space and plate is not None:
                     refs = plate_refs(orig, refs, k0, k1, ys, xs, lat_h, lat_w, plate, warned, text_cache)
                 c["minimax_refs"] = refs
+            c_mem = mem if kind == "positive" else None
+            if c_mem is not None:
+                c["minimax_refs"] = c_mem.blocks(refs)
             kfs = window_keyframes(c.get("minimax_keyframes") or [], k0, k1, warned)
             if split_space:
                 kfs = tile_keyframes(resize_keyframes(kfs, lat_h, lat_w, warned), ys, xs)
@@ -457,9 +474,9 @@ def piece_conds(conds, k0, k1, ys, xs, lat_h, lat_w, crop_images, carry, warned,
                 c["minimax_keyframes"] = kfs
             source = c.get(TEXT_SOURCE) if text else None
             if source is not None:
-                key = (id(source), k0, k1, ys, xs)
+                key = (id(source), k0, k1, ys, xs) + (("memory",) if c_mem is not None and c_mem.in_text else ())
                 if key not in text_cache:
-                    text_cache[key] = piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, text_cache, gen)
+                    text_cache[key] = piece_text(source, f0, frames, ys, xs, lat_h, lat_w, crop_images, text_cache, gen, c_mem)
                 c["cross_attn"], tags = text_cache[key]
                 if tags is not None:
                     c["minimax_token_tags"] = tags
@@ -519,7 +536,7 @@ def split_timeline(prompt):
     return text.strip(), sorted(timeline, key=lambda e: e[0])
 
 
-CUT_MARK = re.compile(r"^\s*(?:\[\s*shot\s*\d*\s*\]\s*)?(?:cut\s*:\s*)?(?:hard\s+cut(?:\s+to)?\b\s*[:,\-]?\s*)?",
+CUT_MARK = re.compile(r"^\s*(?:\[\s*shot\s*\d*\s*\]\s*)?(?:cut\s*:\s*)?(?:hard\s+cut(?:\s+to)?\b\s*[:,.\-]?\s*)?",
                       re.IGNORECASE)
 CUT_START = re.compile(r"^\s*(?:\[\s*shot\s*\d*\s*\]|cut\s*:|hard\s+cut\b)", re.IGNORECASE)
 
@@ -650,7 +667,10 @@ def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_
         end = starts[k + 1] + 2 if k + 1 < len(starts) else latent_t
         if auto_lines is not None:
             f0 = frames_for_tokens(s0)
-            lines = [f - f0 for f in auto_lines if f0 < f < frames_for_tokens(end)]
+            # only this shot's own lines (auto_lines[j] is entry j + 1): the line of the next cut is not one of them,
+            # or the shot would get a last short window with no line at all
+            first, last = shots[k - 1][1] if k else 0, shots[k][1] if k < len(shots) else len(auto_lines) + 1
+            lines = [f - f0 for f in auto_lines[first:last - 1] if f0 < f < frames_for_tokens(end)]
             seg = plan_auto_windows(end - s0, lines, window_frames, overlap_frames, skip_tokens)
         else:
             seg = plan_windows(end - s0, window_frames, overlap_frames, min_final_frames, skip_tokens)
@@ -665,19 +685,25 @@ def fmt_s(x):
     return ("%.1f" % x).rstrip("0").rstrip(".") + "s"
 
 
-def window_timeline(entries, ws, we, new_from=None):
+def window_timeline(entries, ws, we, new_from=None, snap=0.0):
     """Timeline lines for a window [ws, we) seconds, in the window's own time (it starts at 0 s).
     Every action that falls inside the window is listed, even one that starts near its end, so H3 sees
     what is coming and sets it up inside the same shot instead of cutting to it in the next window.
     new_from: second where the window's new frames start (after the carried frames). An action that starts
     before it was already given to an earlier window, so it is left out: a window is told only what is
-    still to come, and does not do an action (or say a line) a second time."""
-    lines = []
+    still to come, and does not do an action (or say a line) a second time.
+    snap (auto_windows): when the first line still to come starts up to `snap` seconds after new_from, it starts at
+    new_from instead. A window can only end on H3's 17-frame grid, so it ends a little before the next line's time;
+    without this, those frames have no line and H3 fills them with something of its own."""
+    lines, first = [], True
     for i, (s, e, text) in enumerate(entries):
         start = 0.0 if i == 0 else s
         if new_from is not None and new_from > ws + 1e-6 and start < new_from - 1e-6:
             continue
         end = e if e is not None else (entries[i + 1][0] if i + 1 < len(entries) else float("inf"))
+        if first and new_from is not None and 0 < start - new_from <= snap + 1e-6:
+            start = new_from
+        first = False
         a, b = max(start, ws), min(end, we)
         if b - a > 0.05:
             lines.append("[{}-{}] {}".format(fmt_s(a - ws), fmt_s(b - ws), text))
@@ -708,7 +734,8 @@ class WindowsWrapper:
                  min_final_frames=0, tile_audio="generate_once", color_match=False, tile_carry="own_tile",
                  plate=None, vae=None, plate_scale=1.0, schedule=None, image_policy="own_window", continuous=True,
                  tile_counts=None, carry_frames=0, carry_mode="guide", skip_tail=False, keystone=False,
-                 keystone_step=1, audio_fade_ticks=0, hard_cuts=False, auto_windows=False):
+                 keystone_step=1, audio_fade_ticks=0, hard_cuts=False, auto_windows=False, memory_frames=0,
+                 voice_memory=False, memory_vae=None):
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
@@ -745,6 +772,10 @@ class WindowsWrapper:
         self.hard_cuts = hard_cuts
         # Long Generation: one window per timeline line, as long as that line (window_frames = the longest window)
         self.auto_windows = auto_windows
+        # Long Generation: earlier stills / voices given to later windows as references (h3_memory)
+        self.memory_frames = memory_frames
+        self.voice_memory = voice_memory
+        self.memory_vae = memory_vae      # decodes the stills for the text encoder; None = the DiT alone sees them
         self.warned = set()
 
     def cut_entries(self, guider):
@@ -776,6 +807,7 @@ class WindowsWrapper:
             # frames frozen at the start of the latent (Extend Video) are already made too
             new_at[f0] = f0 if t0 in cut_at else max(f0, frozen, frames_for_tokens(done) if self.carry_overlap else 0)
             done = max(done, t0 + tn - skip)   # a skipped tail is made again by the next window
+        snap = 16 / FPS if self.auto_windows else 0.0
         shot_starts = [0] + [t for t, _ in shots]
         pics = None
         if shots:
@@ -826,7 +858,8 @@ class WindowsWrapper:
                     cache[key] = prompt if not self.continuous else window_prompt(prompt.strip(), [], True)
                 else:
                     cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, (f0 + frames) / FPS,
-                                                                          new_at.get(f0, f0) / FPS), self.continuous)
+                                                                          new_at.get(f0, f0) / FPS,
+                                                                          snap), self.continuous)
                 keep = window_pictures(f0)
                 if keep is not None:
                     cache[key] = renumber_pictures(cache[key], keep)
@@ -844,7 +877,71 @@ class WindowsWrapper:
                 if src is not None and src.get("images") is not None:
                     kfi = {kf["resolved_frame_index"] for kf in (c.get("minimax_keyframes") or [])}
                     img_at[id(src)] = image_frames(len(src["images"]), kfi, total)
-        return {"compose": compose, "image_frames": img_at, "policy": self.image_policy, "pictures": window_pictures}
+        return {"compose": compose, "image_frames": img_at, "policy": self.image_policy, "pictures": window_pictures,
+                "new_at": new_at}
+
+    def plan_memory(self, windows, conds, latent_t, new_at, shots=()):
+        """{window start: WindowMemory} for the windows that get stills or voices from earlier ones."""
+        if not self.memory_frames and not self.voice_memory:
+            return {}
+        positive = conds.get("positive") or []
+        source = next((c[TEXT_SOURCE] for c in positive if c.get(TEXT_SOURCE) is not None), None)
+        entries = self.schedule or (split_timeline(source["text"])[1] if source is not None else [])
+        total = frames_for_tokens(latent_t)
+        entries, cuts = list(entries), [frames_for_tokens(t) for t, _ in shots]
+        for f, (_, i) in zip(cuts, shots):
+            entries[i] = (f / FPS,) + tuple(entries[i][1:])       # a cut line starts where the cut was snapped to
+        # (first token, first new frame, end): a shot's last window ends at the cut
+        wins = [(t0, new_at[frames_for_tokens(t0)], min([frames_for_tokens(t0 + tn)] + [f for f in cuts if f > frames_for_tokens(t0)]))
+                for t0, tn in windows]
+        # the window that is told each line: the one whose new frames the line starts in
+        told = [next((k for k, (_, new, end) in enumerate(wins) if new <= (0 if i == 0 else round(s * FPS)) < end), None)
+                for i, (s, _, _) in enumerate(entries)]
+        stills = h3_memory.still_candidates(entries, total)
+        bank, own_audio, own_ticks = {}, 0, 0
+        if self.voice_memory:
+            if source is None:
+                logging.warning("MiniMax H3 Long Generation: voice_memory needs the CLIP routed through this node; it "
+                                "is not used.")
+            else:
+                bank = h3_memory.voice_bank(entries, total, [wins[k][2] if k is not None else total for k in told],
+                                            audio_ticks)
+                for n in h3_memory.given_voices(source["text"]):
+                    bank.pop(n, None)          # the user gave this person a voice
+                own = [b["ref_audio_t"] for b in (positive[0].get("minimax_refs") or []) if b.get("ref_audio_t")]
+                own_audio, own_ticks = len(own), sum(own)
+        out = {}
+        for k, (t0, new, _) in enumerate(wins):
+            lines = [entries[i][2] for i, w in enumerate(told) if w == k]
+            # a window with no line of its own goes on with the last one
+            going_on = lines or [entries[i][2] for i, w in enumerate(told) if w is not None and w < k][-1:]
+            wanted = set().union(*[h3_memory.pictures_in(x) for x in going_on])
+            new_t = t0 + next(n for n in range(latent_t - t0 + 1) if frames_for_tokens(t0 + n) >= new)
+            picked = h3_memory.pick_stills(stills, self.memory_frames, t0, new_t, wanted) if k else []
+            who = list(dict.fromkeys(n for x in lines for n in h3_memory.speakers(x)))
+            voices = h3_memory.pick_voices(bank, who, new, frames_for_tokens(t0), audio_ticks, own_audio, own_ticks) if k else []
+            if picked or voices:
+                out[t0] = h3_memory.WindowMemory(picked, voices, self.memory_vae is not None and source is not None)
+                logging.info("MiniMax H3 Long Generation: window {} remembers {}.".format(k + 1, "; ".join(
+                    (["stills at frame " + ", ".join(str(frames_for_tokens(t)) for t in picked)] if picked else []) +
+                    ["the voice of S{} from {:.1f}-{:.1f} s".format(n, a / h3_memory.AUDIO_TICKS, b / h3_memory.AUDIO_TICKS)
+                     for n, a, b in voices])))
+        if self.memory_frames and self.memory_vae is None:
+            logging.info("MiniMax H3 Long Generation: memory_frames without a vae: the text encoder does not see the "
+                         "stills, so they weigh less. Connect the video VAE for the full effect.")
+        return out
+
+    def fill_memory(self, mem, out_v, out_a, pixels):
+        """Take a window's stills and voices from what is finished. pixels: decoded stills, kept for later windows."""
+        h, w = out_v.shape[-2] // 2 * 2, out_v.shape[-1] // 2 * 2
+        mem.latents = [out_v[:, :, t:t + 1, :h, :w].clone() for t in mem.stills]
+        mem.audio = [out_a[..., a:b].clone() for _, a, b in mem.voices]
+        if mem.stills_seen:
+            for t, z in zip(mem.stills, mem.latents):
+                if t not in pixels:
+                    img = self.memory_vae.decode(z)
+                    pixels[t] = img.reshape((-1,) + tuple(img.shape[-3:]))[:1, ..., :3]
+            mem.pixels = [pixels[t] for t in mem.stills]
 
     @staticmethod
     def prefix_window(lat_w, lat_a, mask_w, mask_a, c_lat, c_audio, a_off, device, fade=0):
@@ -1004,12 +1101,15 @@ class WindowsWrapper:
 
         gen = self.generation_state(windows, base_conds, latent_t, frozen_frames(masks[0]) if masks is not None else 0,
                                     shots, cut_at) if self.schedule is not None else None
+        memory = self.plan_memory(windows, base_conds, latent_t, gen["new_at"], shots) if gen is not None and not split_space else {}
+        still_pixels = {}
 
         # Encode everything up front, before the DiT is loaded, one model at a time: first every plate piece
         # (video VAE), then every prompt (text encoder). Interleaving them made the two big models swap for
-        # every piece.
+        # every piece. A window whose prompt includes memory (stills, voices) has to wait for the windows before it:
+        # it is encoded right before it is sampled.
         text_cache = {}
-        pieces = [(t0, tn, yi, xi) for t0, tn in windows for yi, xi in tiles]
+        pieces = [(t0, tn, yi, xi) for t0, tn in windows for yi, xi in tiles if t0 not in memory or not memory[t0].in_text]
         has_source = any(c.get(TEXT_SOURCE) is not None for lst in base_conds.values() for c in lst)
         stages = []
         if self.plate is not None and split_space:
@@ -1104,9 +1204,12 @@ class WindowsWrapper:
                     if prefix_mode and carry is not None:
                         prefix = (carry["latent"], carry.get("audio_latent"), c_a0 - a0)
                         carry = None
+                    mem = memory.get(t0)
+                    if mem is not None:
+                        self.fill_memory(mem, out_v, out_a, still_pixels)
                     guider.conds = piece_conds(base_conds, t0, t0 + tn, ys[yi] if split_space else None,
                                                xs[xi] if split_space else None, lat_h, lat_w, self.crop_images,
-                                               carry, self.warned, text_cache, self.plate, gen)
+                                               carry, self.warned, text_cache, self.plate, gen, mem=mem)
                     shapes = [torch.Size(vshape[:2] + (tn, y1 - y0, x1 - x0)), torch.Size(tuple(ashape[:-1]) + (a1 - a0,))]
                     if sync:
                         sync_conds.append(guider.conds)

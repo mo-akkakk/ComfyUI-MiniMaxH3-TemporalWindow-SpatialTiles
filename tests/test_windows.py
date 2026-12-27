@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.dirname(PACK))
 pack = importlib.import_module(os.path.basename(PACK))
 hw = importlib.import_module(os.path.basename(PACK) + ".h3_windows")
 hg = importlib.import_module(os.path.basename(PACK) + ".h3_guides")
+hm = importlib.import_module(os.path.basename(PACK) + ".h3_memory")
 pack_ext = importlib.import_module(os.path.basename(PACK) + ".h3_extend")
 
 TEXT_DIM = 64
@@ -880,9 +881,11 @@ def test_long_generation_prefix(model):
     ok = w.carry_mode == "prefix" and w.overlap_frames == 39 and w.carry_overlap
     ok &= names == ["model", "clip", "prompt_schedule", "continuous_shot", "window_frames", "short_final_window",
                     "min_final_window_frames", "carry_mode", "carry_prefix_frames", "overlap_frames", "first_last_images",
-                    "skip_tail", "keystone", "keystone_step", "audio_fade_frames", "hard_cuts", "auto_windows"]
+                    "skip_tail", "keystone", "keystone_step", "audio_fade_frames", "hard_cuts", "auto_windows",
+                    "memory_frames", "voice_memory", "vae"]
     ok &= dflt["skip_tail"] is False and dflt["keystone"] is False and dflt["audio_fade_frames"] == 0
     ok &= dflt["hard_cuts"] is False and dflt["auto_windows"] is False
+    ok &= dflt["memory_frames"] == 0 and dflt["voice_memory"] is False
     ok &= dflt["carry_mode"] == "prefix" and dflt["carry_prefix_frames"] == 39
     check("long generation: settings in the new order, no carry_overlap switch (always on), prefix 39 by default", bool(ok))
 
@@ -1414,6 +1417,131 @@ def test_auto_windows(model):
           "{}".format(told), bool(ok))
 
 
+DINNER = ("<Picture 1> is the father. <Picture 2> is the mother. <Picture 3> is the son.\n\nA dining room at night.\n\n"
+          "[0s-1s] The family from <Picture 1>, <Picture 2> and <Picture 3> eating dinner.\n"
+          "[0s-3.5s] [Shot 2] Close-up of the father from <Picture 1>. <Subject 1> (S1) says, <d>[English] Not anymore.</d>\n"
+          "[3.5s-7s] [Shot 3] Hard cut. Close-up of the mother from <Picture 2>. <Subject 2> (S2) says, <d>[English] Our home.</d>\n"
+          "[7s-10.1s] [Shot 4] Hard cut. Close-up of the son from <Picture 3>. <Subject 3> (S3) says, <d>[English] Anyone?</d>\n"
+          "[10.1s-13.6s] [Shot 5] Hard cut. Close-up of the father from <Picture 1>. <Subject 1> (S1) says, <d>[English] Enough.</d>")
+
+
+def test_memory_planning():
+    ents = hw.split_timeline(DINNER)[1]
+    total = 328
+    ok = hm.line_spans(ents, total) == [(0, 24), (24, 84), (84, 168), (168, 242), (242, 326)]
+    cands = hm.still_candidates(ents, total)
+    ok &= cands == [(0, {1, 2, 3}), (10, {1}), (30, {2}), (55, {3}), (75, {1})]
+    ok &= all(t % 5 == 0 for t, _ in cands) and hm.still_candidates([], total) == [(0, set())]
+    check("memory stills: the opening frame and the first clean still of each later line, on one-frame latents", ok)
+    ok = hm.pick_stills(cands, 3, 35, 47, {3}) == [0]                       # the son: no close-ups of his parents
+    ok &= hm.pick_stills(cands, 3, 60, 72, {1}) == [0, 10]                  # the father again: his own close-up too
+    ok &= hm.pick_stills(cands, 2, 60, 72, set()) == [0, 55]                # no pictures named: opening + newest
+    ok &= hm.pick_stills(cands, 1, 60, 72, {1}) == [0] and hm.pick_stills(cands, 0, 60, 72, {1}) == []
+    ok &= hm.pick_stills(cands, 3, 30, 47, set()) == [0, 10]                # the one at 30 is carried in already
+    check("memory stills: opening first, then the newest; carried ones and stills of other people only are left out", ok)
+    ok = hm.speakers("<Subject 2> (S2) looks at <Subject 1> and says, <d>x</d> then <d>y</d>") == [2]
+    ok &= hm.speakers("(S1) says <d>a</d> <Subject 2> says <d>b</d>") == [1, 2] and hm.speakers("he waves") == []
+    ok &= hm.given_voices("<Audio 1> is the voice of <Subject 2>. <Subject 1> is tall.") == {2}
+    tk = hw.audio_ticks
+    bank = hm.voice_bank(ents, total, [73, 73, 158, 243, 328], tk)
+    ok &= bank == {1: (tk(24), tk(73), 73), 2: (tk(84), tk(158), 158), 3: (tk(168), tk(242), 242)}
+    ok &= hm.pick_voices(bank, [1], 243, 204, tk) == [(1, 40, 122)] and hm.pick_voices(bank, [3], 158, 119, tk) == []
+    ok &= hm.pick_voices(bank, [1], 243, 204, tk, used_clips=3) == []
+    long = {n: (0, 600, 360) for n in (1, 2, 3, 4)}
+    got = hm.pick_voices(long, [1, 2, 3, 4], 400, 380, tk)
+    ok &= len(got) == 3 and sum(b - a for _, a, b in got) == 600
+    check("memory voices: a speaker's first line alone of 2 s or more, only for people who spoke before; at most 3 "
+          "clips and 15 s together", bool(ok))
+
+
+def test_memory_timing():
+    ents = hw.split_timeline(DINNER)[1]
+    ws, we, new = 119 / 24, 243 / 24, 158 / 24
+    before = hw.window_timeline(ents, ws, we, new)
+    after = hw.window_timeline(ents, ws, we, new, 16 / 24)
+    ok = before[0].startswith("[2s-5.1s]") and after[0].startswith("[1.6s-5.1s]") and len(after) == len(before)
+    far = hw.window_timeline([(0, 1, "a"), (9, 12, "b")], 5, 12, 6, 16 / 24)
+    ok &= far == ["[4s-7s] b"]
+    check("auto_windows timing: a line up to 16 frames after its window's new frames starts with them; a later one "
+          "keeps its time", ok)
+
+
+def test_memory(model):
+    W, H, N = 384, 256, 328
+    imgs = {"ref_image_%d" % i: torch.full((1, 128, 192, 3), v) for i, v in enumerate((0.1, 0.4, 0.7))}
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2)
+
+    def go(prompt=DINNER, vae=None, clip_on=True, ref_audios=None, audio_vae=None, **kw):
+        log, seen = [], {}
+        args = dict(prompt_schedule="", continuous_shot=False, window_frames=260, short_final_window=False,
+                    min_final_window_frames=22, carry_mode="prefix", carry_prefix_frames=39, overlap_frames=39,
+                    first_last_images="own_window", auto_windows=True)
+        args.update(kw)
+        m, c = pack.MiniMaxH3LongGeneration.execute(model, clip=GenClip(log), vae=vae, **args).result
+        pos, lat = h3.MiniMaxH3ReferenceToVideo.execute(c if clip_on else GenClip([]), prompt, W, H, N, "match", FakeVAE(),
+                                                         audio_vae, imgs, None, None, ref_audios).result[:2]
+        orig = hw.piece_conds
+
+        def spy(conds, k0, k1, *a, **k):
+            out = orig(conds, k0, k1, *a, **k)
+            seen[k0] = out["positive"][0].get("minimax_refs") or []      # the last call is the one that is sampled
+            return out
+        hw.piece_conds = spy
+        n0 = len(log)
+        try:
+            out, pieces = sample_pieces(m, pos, lat, sigmas)
+        finally:
+            hw.piece_conds = orig
+        return out, pieces, log[n0:], [seen[k] for k in sorted(seen)]
+
+    base, _, blog, bseen = go()
+    ok = len(blog) == len(bseen) == 4 and all(len(b) == 3 for b in bseen)
+    out, pieces, log, seen = go(vae=FakeVAE(), memory_frames=3, voice_memory=True)
+    # windows: opening + father, mother, son, father again
+    ok &= len(log) == len(pieces) == 4 and bool(torch.isfinite(out[0]).all())
+    kinds = [[b["kind"] for b in s] for s in seen]
+    ok &= kinds == [["image"] * 3, ["image"] * 4, ["image"] * 4, ["image"] * 5 + ["audio"]]
+    ok &= all(torch.equal(s[3]["latent"], out[0][:, :, 0:1].float().cpu()) for s in seen[1:])
+    ok &= torch.equal(seen[3][4]["latent"], out[0][:, :, 10:11].float().cpu())
+    ok &= torch.equal(seen[3][5]["audio_latent"], out[1][..., 40:122].float().cpu()) and seen[3][5]["ref_audio_t"] == 82
+    texts, items = [e[0] for e in log], [[i["type"] for i in e[2]] for e in log]
+    ok &= items == kinds and texts[0] == blog[0][0]
+    ok &= "<Picture 4> is an earlier moment" in texts[1] and "<Picture 4> and <Picture 5> are earlier" in texts[3]
+    ok &= "<Audio 1> is the voice timbre reference for <Subject 1>'s voice (S1)" in texts[3] and "<Audio" not in texts[2]
+    ok &= texts[2].index("is the son.") < texts[2].index("<Picture 4>") < texts[2].index("A dining room")
+    check("memory: each window after the first gets the opening still, the father his own close-up and voice when he "
+          "speaks again; numbered after the user's pictures, the same for the model and the text encoder", bool(ok))
+    print("    window 4 prompt:", repr(texts[3]))
+
+    _, _, log, seen = go(memory_frames=3)
+    ok = [len(s) for s in seen] == [3, 4, 4, 5] and [e[0] for e in log] == [e[0] for e in blog]
+    _, _, log, seen = go(memory_frames=1, clip_on=False, vae=FakeVAE())
+    ok &= [len(s) for s in seen][1:] == [4] * (len(seen) - 1) and len(seen) > 1
+    check("memory without a vae, or without the CLIP routed: the model still gets the stills, prompts unchanged", bool(ok))
+
+    # hard_cuts: nothing carried, pictures filtered and renumbered per shot, memory numbered after them
+    cut = DINNER.replace("[Shot 2] ", "")
+    _, pieces, log, seen = go(prompt=cut, vae=FakeVAE(), memory_frames=2, voice_memory=True, hard_cuts=True)
+    kinds = [[b["kind"] for b in s] for s in seen]
+    ok = kinds == [["image"] * 3, ["image"] * 2, ["image"] * 2, ["image"] * 3 + ["audio"]]
+    ok &= "<Picture 2> is an earlier moment" in log[1][0] and "<Picture 2> and <Picture 3> are earlier" in log[3][0]
+    ok &= all(p_["mask"] is None or float(p_["mask"][0].min()) == 1 for p_ in pieces)
+    ok &= all("Timeline:" in e[0] for e in log) and "] Close-up of the mother" in log[1][0]
+    check("memory with hard_cuts (and auto_windows: one window per shot, each with its line): a new shot has nothing carried in but still gets the stills and the voice", bool(ok))
+
+    # the user's own voice for the father wins, and counts first
+    own = {"ref_audio_0": {"waveform": torch.rand(1, 2, 32000 * 3), "sample_rate": 32000}}
+    _, _, log, seen = go(prompt=DINNER.replace("is the son.", "is the son. <Audio 1> is the voice of <Subject 1>."),
+                         voice_memory=True, ref_audios=own, audio_vae=FakeAudioVAE())
+    ok = all([b["kind"] for b in s] == ["image"] * 3 + ["audio"] for s in seen)
+    twice = DINNER.replace("(S1) says, <d>[English] Enough", "(S1) says, <d>[English] Enough").replace(
+        "<Subject 1> (S1) says, <d>[English] Enough", "<Subject 2> (S2) says, <d>[English] Enough")
+    _, _, log, seen = go(prompt=twice.replace("is the son.", "is the son. <Audio 1> is the voice of <Subject 1>."),
+                         voice_memory=True, ref_audios=own, audio_vae=FakeAudioVAE())
+    ok &= len(seen[3]) == 5 and "<Audio 2> is the voice timbre reference for <Subject 2>" in log[3][0]
+    check("memory voices: a voice the user connected is kept instead; others are numbered after it", bool(ok))
+
+
 def test_extend_multi(model):
     W, H, N = 384, 256, 243
     pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
@@ -1521,6 +1649,8 @@ if __name__ == "__main__":
     test_exact_crop()
     test_tile_count()
     test_schedule_parsing()
+    test_memory_planning()
+    test_memory_timing()
     with tempfile.TemporaryDirectory() as d:
         model = tiny_model(os.path.join(d, "tiny_h3.safetensors"))
         test_one_window_is_native(model)
@@ -1550,6 +1680,7 @@ if __name__ == "__main__":
         test_hard_cuts(model)
         test_hard_cuts_refs(model)
         test_auto_windows(model)
+        test_memory(model)
         test_extend_multi(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)
