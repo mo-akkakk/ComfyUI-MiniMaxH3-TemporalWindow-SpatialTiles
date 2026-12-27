@@ -196,6 +196,21 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                          "longest window: a longer line is split into windows of that length plus a shorter "
                                          "one for the rest. Windows still carry on from each other as usual. A line under "
                                          "about 17 frames joins the next one."),
+                io.Int.Input("memory_frames", default=0, min=0, max=8,
+                             tooltip="How many stills from earlier in the video each later window is given as reference "
+                                     "pictures, so it remembers people, clothes and places it can no longer see. 0 = off; "
+                                     "1-3 to try. The opening frame comes first, then the first clean frame of the newest "
+                                     "earlier lines. A still of other people only (its line names pictures, but none of "
+                                     "this window's) is left out. Connect the video VAE to vae so the text encoder sees "
+                                     "the stills too. Made for Reference to Video (the ref2va model)."),
+                io.Boolean.Input("voice_memory", default=False,
+                                 tooltip="Someone who speaks again in a later window is given their own earlier voice as "
+                                         "reference audio. Needs lines written as <Subject 1> (S1) says, <d>...</d>; the voice "
+                                         "comes from the first line of at least 2 s that the person speaks alone. No audio VAE "
+                                         "needed. Made for Reference to Video (the ref2va model)."),
+                io.Vae.Input("vae", optional=True,
+                             tooltip="Video VAE, only for memory_frames: turns the stills into pictures for the text encoder. "
+                                     "The text encoder and the model are then loaded again for each window that gets stills."),
             ],
             outputs=[io.Model.Output(), io.Clip.Output()],
         )
@@ -204,7 +219,7 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
     def execute(cls, model, prompt_schedule, continuous_shot, window_frames, short_final_window, min_final_window_frames,
                 carry_mode, carry_prefix_frames, overlap_frames, first_last_images="own_window", skip_tail=False,
                 keystone=False, keystone_step=1, audio_fade_frames=0, hard_cuts=False, auto_windows=False,
-                clip=None) -> io.NodeOutput:
+                memory_frames=0, voice_memory=False, clip=None, vae=None) -> io.NodeOutput:
         if carry_mode == "prefix":
             if carry_prefix_frames >= window_frames:
                 raise ValueError("Minimax H3 Long Generation: carry_prefix_frames ({}) must be less than window_frames ({}), "
@@ -219,7 +234,8 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                  continuous=continuous_shot, carry_frames=carry, carry_mode=mode, skip_tail=skip_tail,
                                  keystone=keystone, keystone_step=keystone_step,
                                  audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0,
-                                 hard_cuts=hard_cuts, auto_windows=auto_windows)
+                                 hard_cuts=hard_cuts, auto_windows=auto_windows, memory_frames=memory_frames,
+                                 voice_memory=voice_memory, memory_vae=vae)
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
 
 

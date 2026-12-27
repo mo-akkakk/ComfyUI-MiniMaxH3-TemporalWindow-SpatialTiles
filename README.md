@@ -23,6 +23,16 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 ## What's new
 
+**1.14.0**
+- Long Generation: new **`memory_frames`** — later windows are given stills from earlier in the video as reference pictures, so they remember people, clothes and places that are no longer in the carried frames. Connect the video VAE to the node's new `vae` input so the text encoder sees the stills too. Off by default. See [Memory](#memory).
+- Long Generation: new **`voice_memory`** — someone who speaks again in a later window is given their own earlier voice as reference audio. No audio VAE needed. Off by default.
+- `auto_windows`: a line now starts exactly where its window's new frames start. Windows can only end on H3's 17-frame grid, so up to 16 frames before a line's time had no instruction, and H3 could fill them with a shot of its own.
+- `auto_windows` with `hard_cuts`: a shot no longer gets an extra short window without a line just before the next cut.
+- `hard_cuts`: "Hard cut." with a full stop is removed cleanly from the shot's prompt.
+- Timeline: an action that starts right where a window ends is no longer lost. Neither window was told it (with the default settings, an action at `8.7s`); now the next window gets it.
+- New example workflow: `Minimax-H3 R2V + Video Extend.json` (see [Example workflows](#example-workflows)).
+- `hard_cuts` with **Image to Video**: lines and scene sentences that name `<Picture 1>` or `<Picture 2>` (the first / last image) are no longer left out of the prompts, which could leave a shot with no line at all.
+
 **1.13.0**
 - Long Generation: new **`auto_windows`** option — windows follow the timeline: each line gets a window of its own, as long as that line, so a short action gets a short window and every action or sentence is made whole inside one window instead of being cut at a window join. `window_frames` becomes the longest window: a longer line is split into windows of that length plus a shorter one for the rest. Windows still carry on from each other as usual. Works with `prompt_schedule` and with a timeline in the prompt box, and inside each shot with `hard_cuts`. See [Auto windows](#auto-windows).
 - Extend Video: **several clips** — connect `video_2`, `video_3`… (with `audio_2`, `audio_3`… for their sound), each with its own `position` (start, end or custom) and `frame_idx`. All clips are frozen at their places and everything between them is generated. Overlapping clips are refused with a clear message.
@@ -166,6 +176,7 @@ In the `example_workflows` folder (also listed in ComfyUI under **Workflow → B
 | `MiniMax_H3_Inpainting_1STG.json` | Stage 1 inpainting: only a masked area of the video is regenerated. |
 | `MiniMax_H3_Inpainting_cropping_1STG.json` | Stage 1 inpainting on a crop: the masked area is cropped out and generated on its own, then placed back into the video. |
 | `Minimax-H3_latent_upscaler.json` | Stage 2: latent upscale of the stage-1 result, then a refine pass through the V2V node. |
+| `Minimax-H3 R2V + Video Extend.json` | Reference to Video with a clip extended by Extend Video. Long Generation (with `memory_frames` and `voice_memory`) and Multi Guide are in it too, bypassed: enable them to use them. |
 
 They use a few other node packs; ComfyUI Manager's **Install Missing Custom Nodes** finds them: KJNodes, Video Helper Suite, rgthree, Easy Use, RES4LYF, Nuke Nodes, MTB (comfy-mtb), MaskVidExperiments, ComfyUI-Open-H3-Regenerate, Comfyui_DualVideoCompare, Comfyui-MMH3-UltimateUpscale, ReservedVRAM and fearnworks nodes. The latent upscaler model comes from [LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler) (a note in the workflow links it).
 
@@ -394,7 +405,7 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 With **`auto_windows`** on, the windows follow your timeline instead of a fixed length: each line gets a window of its own, as long as that line (plus the frames carried in). A short action gets a short window, and every action or sentence is made whole inside one window instead of being cut at a window join.
 - **`window_frames` is the longest window.** A line longer than that is split into windows of that length plus a shorter one for the rest.
 - **Windows still carry on from each other** (prefix or carry_frames, skip_tail, keystone), exactly as with fixed windows.
-- **Each window ends just before the next line starts**, on H3's grid (window lengths are 17k+5 frames), so a window may end up to 16 frames before its line ends; the next window makes the rest.
+- **Each window ends just before the next line starts**, on H3's grid (window lengths are 17k+5 frames), so a window may end up to 16 frames before its line ends. The next line then starts right there, so no frames are left without a line.
 - **A line under about 17 frames joins the next one** — a window that short would only add a join.
 - More lines means more windows and more joins, where drift can creep in: give each line a real action rather than splitting one action into many lines.
 - Works with `prompt_schedule` and with a timeline in the prompt box; with `hard_cuts`, inside each shot. The console lists the windows.
@@ -419,6 +430,25 @@ For a video made of several shots, turn on **`hard_cuts`** and start each new sh
 - **Say what each shot must not do.** H3 still decides the framing inside a shot. If it opens on a wide shot or adds a person in the foreground, write it out in that shot's line: "The shot opens directly on a tight close-up of … only, his face and shoulders fill the frame for the whole shot, nobody else in the frame." In the scene paragraph, "no other people are visible at any time, there is never a wide shot and the camera never cuts away from the person" helps.
 - **Each shot can come out differently.** With one prompt for the whole scene, a shot you don't like means re-running all of them. For full control of every shot, one generation per shot, cut together in an editor, is still the most predictable way.
 
+#### Memory
+
+A window only sees its prompt, your reference pictures and the frames carried in from the window before. Anything the video invented earlier (a pair of glasses, what is on the table) is gone once it is out of the carried frames. A longer `carry_prefix_frames` is a slow way to keep it: those frames are part of every window, so there are more and longer windows. Memory gives a later window just what it needs.
+
+**`memory_frames`** (0 = off; try 1 to 3) gives each later window that many stills from earlier, as extra reference pictures after your own:
+- **Which stills:** the opening frame first, then the first clean frame of each earlier line, newest first. Stills the window already carries are skipped, and so are stills of other people only: when a line names pictures (`<Picture 1>`) and this window's lines name only others, its still is left out. So a close-up of the son is not handed a close-up of the father.
+- **Connect the video VAE to `vae`.** The text encoder then sees the stills too, as the next `<Picture N>`, and the node adds a sentence to the prompt saying what they are. Those windows are encoded right before they are made, so the text encoder and the model are loaded again for each of them. Without the VAE only the video model gets the stills: faster, but they weigh less.
+- **Works with `hard_cuts`**, where nothing else is carried into a new shot.
+- **If a still shows up as a shot of its own** (H3 can cut away to a reference picture), use fewer stills.
+
+**`voice_memory`** gives someone who speaks again their own earlier voice as reference audio:
+- Write speech as `<Subject 1> (S1) says, <d>[English] ...</d>`, with the same number for the same person every time.
+- The voice comes from the first line of at least 2 seconds that the person speaks alone, and stays that one, so it does not drift. Someone who has not spoken yet gets nothing.
+- A voice you connect yourself wins: say in the scene whose it is (`<Audio 1> is the voice of <Subject 1>.`).
+- At most 3 voices and 15 seconds per window, yours included.
+- H3 may now and then repeat words from a reference voice in a silent moment. Turn it off if you hear that.
+
+Both are made for **Reference to Video** (the ref2va model). The console lists what each window remembers.
+
 ### Settings
 
 | Setting | What it does |
@@ -437,6 +467,9 @@ For a video made of several shots, turn on **`hard_cuts`** and start each new sh
 | `audio_fade_frames` | `0` = off; `carry_mode` = prefix. The last frames of the carried audio are partly regenerated, more toward the join, so the sound hands over smoothly. `7` (about 0.3 s) if you hear a pop or jump at window joins. |
 | `hard_cuts` | Off by default. For a video of several shots: timeline lines starting with `cut:`, `[Shot N]` or `hard cut` start a new shot, with a new window at the cut and nothing carried across it, and each shot gets only the reference pictures its lines name (plus those named only in the scene). See [Several shots](#several-shots-hard_cuts). |
 | `auto_windows` | Off by default. Windows follow the timeline: one window per line, as long as that line, with `window_frames` as the longest window (a longer line is split). See [Auto windows](#auto-windows). |
+| `memory_frames` | `0` = off. How many stills from earlier in the video each later window is given as reference pictures. See [Memory](#memory). |
+| `voice_memory` | Off by default. Someone who speaks again in a later window is given their own earlier voice as reference audio. See [Memory](#memory). |
+| `vae` (input) | The video VAE, only for `memory_frames`: lets the text encoder see the stills. |
 
 There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 
