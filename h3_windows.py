@@ -68,6 +68,17 @@ def frozen_frames(mask_v):
     return frames_for_tokens(t)
 
 
+def kept_gap(mask_v):
+    """(kept, end): the frames kept at the start of the video (frozen_frames), and where the part to make after them
+    ends: at the next kept clip, else at the end of the video."""
+    kept, t = frozen_frames(mask_v), 0
+    while t < mask_v.shape[2] and frames_for_tokens(t) < kept:
+        t += 1
+    while t < mask_v.shape[2] and float(mask_v[:, :, t].max()) > 0.0:
+        t += 1
+    return kept, frames_for_tokens(t)
+
+
 def memory_note():
     """GPU memory after a window, for the log: a run that slows down window after window shows here."""
     try:
@@ -557,6 +568,24 @@ def shot_text(text):
     return rest[:1].upper() + rest[1:] if rest else text
 
 
+def place_lines(entries, kept=0.0, gap_end=float("inf"), shots=()):
+    """The timeline as the windows use it. The first line always starts at 0 s, whatever its time.
+    kept, gap_end: seconds where the part to make after a kept opening (Video Regenerate/Extend, Extend Video) starts
+    and ends. A line that starts in the kept part counts as done there and is told to no window; but one that lies
+    mostly in the part to make was only timed a little early, so it is moved to where that part starts. The first line
+    is then judged by the time it is written with. shots: a line that starts a shot (hard_cuts) stays at its cut."""
+    cuts = {i for _, i in shots}
+    out = []
+    for i, (s, e, text) in enumerate(entries):
+        start = 0.0 if i == 0 else s
+        if start < kept - MIN_LINE and i not in cuts:
+            end = e if e is not None else (entries[i + 1][0] if i + 1 < len(entries) else gap_end)
+            if min(end, gap_end) - max(s, kept) > max(0.0, end - s) / 2:
+                start = kept
+        out.append((start, e, text))
+    return out
+
+
 def plan_shots(entries, latent_t):
     """hard_cuts: [(first latent token of the shot, index of its first entry)] for each shot after the first.
     A cut line's time is snapped to the nearest 17-frame block (where a window can start); cuts that land on the
@@ -658,10 +687,11 @@ def plan_auto_windows(latent_t, line_frames, window_frames, overlap_frames, skip
 
 
 def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_frames=0, skip_tokens=0,
-                      auto_lines=None):
+                      auto_lines=None, first_line=0):
     """Windows for a video of several shots: each shot is planned on its own (plan_windows) and its first window
     starts at the cut. A shot's last window runs 2 latents (5 frames) past the cut, because a window is 5k+2
-    latents long; the next shot's first window overwrites them. Returns (windows, set of starts at a cut)."""
+    latents long; the next shot's first window overwrites them. auto_lines: first frame of every line after the first
+    (auto_windows); first_line: that of the first. Returns (windows, set of starts at a cut)."""
     starts = [0] + [t for t, _ in shots]
     windows, cut_at = [], set()
     for k, s0 in enumerate(starts):
@@ -672,6 +702,8 @@ def plan_shot_windows(latent_t, shots, window_frames, overlap_frames, min_final_
             # or the shot would get a last short window with no line at all
             first, last = shots[k - 1][1] if k else 0, shots[k][1] if k < len(shots) else len(auto_lines) + 1
             lines = [f - f0 for f in auto_lines[first:last - 1] if f0 < f < frames_for_tokens(end)]
+            if k == 0 and first_line > 0:
+                lines.insert(0, first_line)
             seg = plan_auto_windows(end - s0, lines, window_frames, overlap_frames, skip_tokens)
         else:
             seg = plan_windows(end - s0, window_frames, overlap_frames, min_final_frames, skip_tokens)
@@ -711,15 +743,15 @@ def going_on_text(text):
 
 
 def running_line(entries, new_from, since=0.0, snap=0.0):
-    """Index of the line that started before new_from (and not before `since`) and still runs there, or None. None
+    """Index of the line that started before new_from (and not before `since`, with the same leeway as
+    window_timeline, so a line that some window is told always counts) and still runs there, or None. None
     also when another line starts there, up to `snap` seconds later (window_timeline moves that one to new_from)."""
     out = None
-    if any(-MIN_LINE <= s - new_from <= snap + 1e-6 for s, _, _ in entries[1:]):
+    if any(-MIN_LINE <= s - new_from <= snap + 1e-6 for s, _, _ in entries):
         return None
-    for i, (s, e, _) in enumerate(entries):
-        start = 0.0 if i == 0 else s
+    for i, (start, e, _) in enumerate(entries):
         end = e if e is not None else (entries[i + 1][0] if i + 1 < len(entries) else float("inf"))
-        if start >= since - 1e-6 and new_from - start > MIN_LINE and end - new_from > MIN_LINE:
+        if start >= since - MIN_LINE and new_from - start > MIN_LINE and end - new_from > MIN_LINE:
             out = i
     return out
 
@@ -738,8 +770,7 @@ def window_timeline(entries, ws, we, new_from=None, snap=0.0, going_on=None):
     going_on (auto_windows): index of the line that an earlier window was told and that still runs at new_from. Until
     the next line, or its own end, the window is told that this shot goes on (going_on_text)."""
     lines, first, next_at = [], True, we
-    for i, (s, e, text) in enumerate(entries):
-        start = 0.0 if i == 0 else s
+    for i, (start, e, text) in enumerate(entries):
         if new_from is not None and new_from > ws + 1e-6:
             if new_from - start > MIN_LINE:
                 continue
@@ -842,7 +873,7 @@ class WindowsWrapper:
                     return split_timeline(src["text"])[1]
         return []
 
-    def generation_state(self, windows, conds, latent_t, frozen=0, shots=(), cut_at=()):
+    def generation_state(self, windows, conds, latent_t, frozen=0, shots=(), cut_at=(), gap_end=None):
         """Long Generation node: each window's prompt is the scene plus a timeline in the window's own time
         (H3's native prompt format), and Image to Video's first/last images only in their own window."""
         sources = [c[TEXT_SOURCE] for lst in conds.values() for c in lst if c.get(TEXT_SOURCE) is not None]
@@ -850,6 +881,7 @@ class WindowsWrapper:
             logging.warning("MiniMax H3 Long Generation: prompt_schedule needs the CLIP routed through this node "
                             "into Image to Video or Reference to Video; every window uses the full prompt.")
         total = frames_for_tokens(latent_t)
+        gap_end = total if gap_end is None else gap_end      # where the part after the frozen frames ends (place_lines)
         cache = {}
         # where each window's new frames start: windows run one after another, and everything before that frame
         # was made (and its actions told) by earlier windows
@@ -886,8 +918,9 @@ class WindowsWrapper:
             return pics[shot_of(f0)] if pics is not None else None
 
         def shot_entries(entries, f0):
-            """hard_cuts: only the lines of the shot this window belongs to, the cut line moved to the shot's start
-            (where it was snapped to) and without its cut marker."""
+            """The lines as place_lines puts them. hard_cuts: only those of the shot this window belongs to, the cut
+            line moved to the shot's start (where it was snapped to) and without its cut marker."""
+            entries = place_lines(entries, frozen / FPS, gap_end / FPS, shots)
             if not shots or not entries:
                 return entries
             k = shot_of(f0)
@@ -902,8 +935,13 @@ class WindowsWrapper:
                 out.append((max(s0, start), e0, shot_text(text)))
             return out
         if frozen:
-            logging.info("MiniMax H3 Long Generation: frames 0-{} are frozen (Extend Video); actions starting before "
-                         "{:.2f} s are left out of the timeline.".format(frozen - 1, frozen / FPS))
+            logging.info("MiniMax H3 Long Generation: frames 0-{} are kept from your video; lines that lie mostly "
+                         "before {:.2f} s are left out of the timeline.".format(frozen - 1, frozen / FPS))
+            written = self.schedule or (split_timeline(sources[0]["text"])[1] if sources else [])
+            for (s0, _, text), (s1, _, _) in zip(written, place_lines(written, frozen / FPS, gap_end / FPS, shots)):
+                if s1 - s0 > MIN_LINE:
+                    logging.info("MiniMax H3 Long Generation: the line at {} starts at {:.2f} s, where the kept part "
+                                 "ends: \"{}\"".format(fmt_s(s0), s1, text if len(text) <= 80 else text[:77] + "..."))
 
         def going_on(entries, f0):
             """auto_windows: the line a window goes on with (it was too long for the window that was told it)."""
@@ -958,7 +996,7 @@ class WindowsWrapper:
         return {"compose": compose, "image_frames": img_at, "policy": self.image_policy, "pictures": window_pictures,
                 "new_at": new_at}
 
-    def plan_memory(self, windows, conds, latent_t, new_at, shots=()):
+    def plan_memory(self, windows, conds, latent_t, new_at, shots=(), kept=0, gap_end=None):
         """{window start: WindowMemory} for the windows that get stills or voices from earlier ones."""
         if not self.memory_frames and not self.voice_memory:
             return {}
@@ -966,7 +1004,8 @@ class WindowsWrapper:
         source = next((c[TEXT_SOURCE] for c in positive if c.get(TEXT_SOURCE) is not None), None)
         entries = self.schedule or (split_timeline(source["text"])[1] if source is not None else [])
         total = frames_for_tokens(latent_t)
-        entries, cuts = list(entries), [frames_for_tokens(t) for t, _ in shots]
+        entries = place_lines(entries, kept / FPS, (total if gap_end is None else gap_end) / FPS, shots)
+        cuts = [frames_for_tokens(t) for t, _ in shots]
         for f, (_, i) in zip(cuts, shots):
             entries[i] = (f / FPS,) + tuple(entries[i][1:])       # a cut line starts where the cut was snapped to
         # (first token, first new frame, end): a shot's last window ends at the cut
@@ -974,7 +1013,7 @@ class WindowsWrapper:
                 for t0, tn in windows]
         # the window that is told each line: the one whose new frames the line starts in
         late = MIN_LINE * FPS
-        told = [next((k for k, (_, new, end) in enumerate(wins) if new - late <= (0 if i == 0 else s * FPS) < end - late), None)
+        told = [next((k for k, (_, new, end) in enumerate(wins) if new - late <= s * FPS < end - late), None)
                 for i, (s, _, _) in enumerate(entries)]
         stills = h3_memory.still_candidates(entries, total)
         bank, own_audio, own_ticks = {}, 0, 0
@@ -1156,24 +1195,30 @@ class WindowsWrapper:
         latent_t, lat_h, lat_w, audio_t = vshape[2], vshape[3], vshape[4], ashape[-1]
         skip = CLIP_TOKENS if self.skip_tail else 0
         windows = plan_windows(latent_t, self.window_frames, self.overlap_frames, self.min_final_frames, skip)
+        masks = comfy.utils.unpack_latents(denoise_mask, latent_shapes)[:2] if denoise_mask is not None else None
+        kept, gap_end = 0, frames_for_tokens(latent_t)
+        if masks is not None and self.schedule is not None:
+            kept, gap_end = kept_gap(masks[0])
         cut_at, shots = set(), []
-        auto_lines = None
-        if self.auto_windows and self.schedule is not None:
-            ents = self.cut_entries(executor.class_obj)
-            auto_lines = [int(round(s0 * FPS)) for s0, _, _ in ents[1:]]
-            if ents:
-                windows = plan_auto_windows(latent_t, auto_lines, self.window_frames, self.overlap_frames, skip)
-                logging.info("MiniMax H3 Long Generation: auto windows, one per timeline line: {}.".format(", ".join(
-                    "{}-{}".format(frames_for_tokens(a), frames_for_tokens(a + b) - 1) for a, b in windows)))
+        auto_lines, first_line = None, 0
         if self.hard_cuts and self.schedule is not None:
             shots = plan_shots(self.cut_entries(executor.class_obj), latent_t)
-            if shots:
-                windows, cut_at = plan_shot_windows(latent_t, shots, self.window_frames, self.overlap_frames,
-                                                    self.min_final_frames, skip, auto_lines)
-                logging.info("MiniMax H3 Long Generation: hard cuts at {} ({} shots, {} windows); nothing is carried "
-                             "across a cut.".format(", ".join("frame {} ({:.2f} s)".format(
-                                 frames_for_tokens(t), frames_for_tokens(t) / FPS) for t, _ in shots),
-                                 len(shots) + 1, len(windows)))
+        if self.auto_windows and self.schedule is not None:
+            ents = place_lines(self.cut_entries(executor.class_obj), kept / FPS, gap_end / FPS, shots)
+            auto_lines = [int(round(s0 * FPS)) for s0, _, _ in ents[1:]]
+            if ents:
+                first_line = int(round(ents[0][0] * FPS))          # 0, unless it was moved to the end of a kept opening
+                windows = plan_auto_windows(latent_t, ([first_line] if first_line else []) + auto_lines,
+                                            self.window_frames, self.overlap_frames, skip)
+                logging.info("MiniMax H3 Long Generation: auto windows, one per timeline line: {}.".format(", ".join(
+                    "{}-{}".format(frames_for_tokens(a), frames_for_tokens(a + b) - 1) for a, b in windows)))
+        if shots:
+            windows, cut_at = plan_shot_windows(latent_t, shots, self.window_frames, self.overlap_frames,
+                                                self.min_final_frames, skip, auto_lines, first_line)
+            logging.info("MiniMax H3 Long Generation: hard cuts at {} ({} shots, {} windows); nothing is carried "
+                         "across a cut.".format(", ".join("frame {} ({:.2f} s)".format(
+                             frames_for_tokens(t), frames_for_tokens(t) / FPS) for t, _ in shots),
+                             len(shots) + 1, len(windows)))
         if self.tile_counts is not None:
             xs = plan_tiles_count(lat_w, self.tile_counts[0], self.tile_overlap)
             ys = plan_tiles_count(lat_h, self.tile_counts[1], self.tile_overlap)
@@ -1198,13 +1243,15 @@ class WindowsWrapper:
 
         noise_v, noise_a = comfy.utils.unpack_latents(noise, latent_shapes)[:2]
         lat_v, lat_a = comfy.utils.unpack_latents(latent_image, latent_shapes)[:2]
-        masks = comfy.utils.unpack_latents(denoise_mask, latent_shapes)[:2] if denoise_mask is not None else None
         out_v = torch.zeros(vshape, dtype=torch.float32)
         out_a = torch.zeros(ashape, dtype=torch.float32)
 
-        gen = self.generation_state(windows, base_conds, latent_t, frozen_frames(masks[0]) if masks is not None else 0,
-                                    shots, cut_at) if self.schedule is not None else None
-        memory = self.plan_memory(windows, base_conds, latent_t, gen["new_at"], shots) if gen is not None and not split_space else {}
+        gen = memory = None
+        if self.schedule is not None:
+            gen = self.generation_state(windows, base_conds, latent_t, kept, shots, cut_at, gap_end)
+            if gen is not None and not split_space:
+                memory = self.plan_memory(windows, base_conds, latent_t, gen["new_at"], shots, kept, gap_end)
+        memory = memory or {}
         still_pixels = {}
 
         # Encode everything up front, before the DiT is loaded, one model at a time: first every plate piece

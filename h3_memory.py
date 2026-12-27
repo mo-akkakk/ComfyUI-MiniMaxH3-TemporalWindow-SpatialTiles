@@ -31,7 +31,7 @@ def line_spans(entries, total):
     it and outlasts it ([0s-1s] then [0s-3.5s]) starts where that one ends; a line ends where the next one starts."""
     starts = []
     for i, (s, e, _) in enumerate(entries):
-        start = 0.0 if i == 0 else s
+        start = s
         if i > 0:
             prev = entries[i - 1][1]
             if prev is not None and start < prev and (e is None or e > prev):

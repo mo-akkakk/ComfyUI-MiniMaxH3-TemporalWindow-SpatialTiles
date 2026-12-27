@@ -1593,7 +1593,15 @@ def test_split_line():
           len(told) == 3 and not said and not any("goes on" in t for t in told))
     # only auto_windows; lines kept by an Extend Video clip, and time that no line covers, are as before
     ok = not any("goes on" in t for t in go(text, 124, auto=False)[0])
-    ok &= not any("goes on" in t for t in go("Scene.\n[0s-9s] He walks.", 124, frozen=39)[0])
+    ok &= not any("walks" in t for t in go("Scene.\n[0s-3s] He walks.", 124, frozen=39)[0])
+    # frames 0-84 are kept (3.54 s) and the line is written at 3.5 s: told right after them, and its later windows go on
+    kept = ("Scene.\n[0s-3.5s] Already made.\n[3.5s-6.9s] Close-up of her. She says, <d>Our home.</d>\n"
+            "[6.9s-7.8s] The same close-up. She says, <d>Not selling.</d>")
+    told, said = go(kept, 56, frozen=85, ov=5)
+    have = [("Our home" in t, "goes on" in t, "Not selling" in t) for t in told]
+    first = [k for k, h in enumerate(have) if h[0]]
+    ok &= len(first) == 1 and have[first[0] + 1] == (False, True, False) and len(said) == 1
+    ok &= not any("Already made" in t and "goes on" in t for t in told)
     ok &= sum("goes on" in t for t in go("Scene.\n[0s-4s] He walks.", 90)[0]) == 1
     told, said = go("Scene.\n[0s-10s] He walks along the street", 90)
     ok &= not said and len(told) > 2 and all("It still shows: He walks along the street. Nobody" in t for t in told[1:])
@@ -1603,6 +1611,58 @@ def test_split_line():
     ok &= hw.going_on_text("she says <d>a</d>").endswith("already in it. Nobody speaks.")
     check("auto_windows: a long line without speech goes on too; fixed windows, frozen clips and lines that ended are "
           "as before", ok, "" if ok else str(told))
+
+
+def test_place_lines():
+    def P(text, kept=85 / 24, end=187 / 24, **k):
+        return [round(s, 2) for s, _, _ in hw.place_lines(hw.parse_schedule(text), kept, end, **k)]
+    ok = P("[0s-3.5s] a\n[3.4s-7s] b\n[7s-7.8s] c") == [0, 3.54, 7]          # a little early: moved
+    ok &= P("[0s-3s] a\n[3s-3.8s] b\n[3.8s-7s] c") == [0, 3, 3.8]             # mostly in the kept part: stays there
+    ok &= P("[2s-7s] a") == [3.54] and P("[5s-7s] a") == [3.54]               # the first line, by its written time
+    ok &= P("[0s-3s] a") == [0] and P("[0s-10s] a") == [0]                    # 4.25 of 10 s is not most of it
+    ok &= P("0s: a\n3.2s: b\n3.4s: c") == [0, 3.2, 3.54]                      # no end: until the next line, or the gap's end
+    ok &= P("[0s-3s] a\n[7.5s-10s] b") == [0, 7.5]
+    ok &= P("2s: a\n3s: b", 0.0, 10.0) == [0, 3]                              # nothing kept: as before
+    ok &= P("0s: a\n3.4s: cut: b", shots=[(25, 1)]) == [0, 3.4]               # a cut stays where it is
+    mask = torch.ones(1, 1, 72, 4, 4)
+    ok &= hw.kept_gap(mask) == (0, 243)
+    mask[:, :, :25] = 0
+    mask[:, :, 55:] = 0
+    ok &= hw.kept_gap(mask) == (85, 187)
+    check("kept footage: a line that starts before the gap but lies mostly in it is moved to its start; the others stay", ok)
+
+
+def test_kept_footage(model):
+    """Through the node: frames 0-84 and 187-242 are kept, the timeline is for the gap."""
+    W, H, N = 256, 128, 243
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 1)
+
+    def told(lines, **kw):
+        log = []
+        args = dict(prompt_schedule="", continuous_shot=False, window_frames=90, short_final_window=False,
+                    min_final_window_frames=22, carry_mode="prefix", carry_prefix_frames=5, overlap_frames=39,
+                    first_last_images="own_window", auto_windows=True)
+        args.update(kw)
+        m, c = pack.MiniMaxH3LongGeneration.execute(model, clip=GenClip(log), **args).result
+        pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), "A room.\n" + lines, W, H, N).result[:2]
+        v, a = lat["samples"].unbind()
+        mv, ma = torch.ones_like(v[:, :1]), torch.ones_like(a[:, :1])
+        mv[:, :, :25] = 0
+        mv[:, :, 55:] = 0
+        n0 = len(log)
+        run(m, pos, dict(lat, noise_mask=comfy.nested_tensor.NestedTensor((mv, ma))), sigmas)
+        return [e[0] for e in log[n0:]]
+    home = "She says, <d>Our home.</d>"
+    early = told("[0s-3.5s] The start.\n[3.4s-7s] " + home + "\n[7s-7.8s] She nods.")
+    exact = told("[0s-3.5s] The start.\n[3.55s-7s] " + home + "\n[7s-7.8s] She nods.")
+    ok = early == exact and all(sum(x in t for t in early) == n for x, n in (("Our home", 1), ("nods", 1), ("The start", 0)))
+    results = [early, exact]
+    for lines, kw in (("[3.4s-7.8s] " + home, {}), ("[0s-3.5s] The start.\n[3.4s-7s] " + home, {"auto_windows": False}),
+                      ("[0s-3.5s] The start.\n[3.4s-7s] " + home, {"memory_frames": 2, "voice_memory": True})):
+        results.append(told(lines, **kw))
+        ok &= sum("Our home" in t for t in results[-1]) == 1
+    check("kept footage through Long Generation: a line written 0.14 s early is told once, as if it were on time; also as "
+          "the only line, with fixed windows and with memory", ok, "" if ok else str(results))
 
 
 def test_no_lost_lines():
@@ -2023,6 +2083,7 @@ if __name__ == "__main__":
     test_memory_timing()
     test_no_lost_lines()
     test_split_line()
+    test_place_lines()
     test_look_lock()
     test_timeline_read()
     with tempfile.TemporaryDirectory() as d:
@@ -2059,6 +2120,7 @@ if __name__ == "__main__":
         test_memory(model)
         test_extend_multi(model)
         test_look_lock_sampling(model)
+        test_kept_footage(model)
         test_timeline(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)

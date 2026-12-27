@@ -23,6 +23,10 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 ## What's new
 
+**1.15.1**
+- Long Generation after kept footage (Video Regenerate/Extend, Extend Video): a timeline line that starts before the kept part ends, but lies mostly in the part to make, is no longer left out. It now starts where the kept part ends, so the times need not match exactly (`[3.4s-7s]` when the kept part ends at 3.54 s). Lines that lie mostly in the kept part are still left out, so nothing is said twice.
+- `auto_windows` after kept footage (Video Regenerate/Extend, Extend Video): a line written right where the kept part ends (`3.5s` when it ends at 3.54 s) and too long for one window still left its second window without a line, so H3 could cut to something else there. That window is now told that the same shot goes on.
+
 **1.15.0**
 - New node: **Minimax H3 Video Regenerate/Extend** — cut your videos on a timeline and regenerate only the parts you choose. See [Video Regenerate/Extend node](#video-regenerateextend-node).
 - Long Generation: new **`look_lock`** — against the slow drift of colour and brightness over many windows. Each finished window is compared with the first window of its shot, and its shift in colour and light is taken off before the next window carries on from it. Made for one long shot. Off by default, and no extra time or VRAM to speak of. See [Look lock](#look-lock).
@@ -38,6 +42,9 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 - Timeline: an action that starts right where a window ends is no longer lost. Neither window was told it (with the default settings, an action at `8.7s`); now the next window gets it.
 - New example workflow: `Minimax-H3 R2V + Video Extend.json` (see [Example workflows](#example-workflows)).
 - `hard_cuts` with **Image to Video**: lines and scene sentences that name `<Picture 1>` or `<Picture 2>` (the first / last image) are no longer left out of the prompts, which could leave a shot with no line at all.
+
+<details>
+<summary><b>Read more: older versions</b></summary>
 
 **1.13.0**
 - Long Generation: new **`auto_windows`** option — windows follow the timeline: each line gets a window of its own, as long as that line, so a short action gets a short window and every action or sentence is made whole inside one window instead of being cut at a window join. `window_frames` becomes the longest window: a longer line is split into windows of that length plus a shorter one for the rest. Windows still carry on from each other as usual. Works with `prompt_schedule` and with a timeline in the prompt box, and inside each shot with `hard_cuts`. See [Auto windows](#auto-windows).
@@ -158,6 +165,8 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 **1.0.0**
 - First release: sequential temporal windows with overlap carry and crossfade, per-window (and per-tile) prompt re-encoding, spatial tiles, works with KSampler and SamplerCustomAdvanced.
+
+</details>
 
 ## Install
 
@@ -333,7 +342,7 @@ Load Video --frames--> video,   --audio--> audio  (+ vae, audio_vae)
 - **Several clips:** connect another clip to `video_2` and a `video_3` slot appears, and so on (up to 9 clips). Each has its own `position_N` (start, end or custom) and `frame_idx_N` (shown with custom), and its sound goes in `audio_N`. All clips are frozen at their places and everything between them is generated — e.g. clip 1 at the start, `video_2` at the end and the model makes the bridge between them. Clips must not overlap (the node says which ones do); a gap of under 17 frames between two clips gets a warning, as the model has very little room to join them. `clip_latent` is for the first clip only.
 - **Audio:** connect the clip's audio and the audio_vae to keep its sound at the same position; without it, audio is generated for the whole video.
 - **`clip_latent` (optional, instead of `video`):** the clip as an H3 latent — e.g. a video you generated, saved with Save Latent and loaded with Load Latent. It is used as it is, with its audio, so it is not decoded and encoded again: the frozen part is exactly what H3 made. It must be the same size as the video you generate (a latent cannot be resized). A longer latent is cut in whole 17-frame blocks, keeping the seam side.
-- **With Long Generation:** works, with the clip at the `start`: window 1 starts from the clip, and timeline actions that start before the clip ends are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip). Later windows only see the previous window's frames, not your clip, so they can drift from it; for a single extension, a plain sampler run is the safer choice.
+- **With Long Generation:** works, with the clip at the `start`: window 1 starts from the clip, and timeline lines that lie mostly inside the clip are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip). A line that starts a little before the clip ends is moved to its end. Later windows only see the previous window's frames, not your clip, so they can drift from it; for a single extension, a plain sampler run is the safer choice.
 
 **Use your original footage for the clip part.** The frozen frames go through the VAE once (encoded, then decoded with the rest), so they come back very slightly softer than your original — like re-saving a JPEG. In the edit, use your original clip from `clip_start` for `frozen_frames` frames and the generated video around it: the cuts line up in timing and motion.
 
@@ -361,7 +370,7 @@ Keys: Space plays, S splits, Delete removes the selected clip from its track, Ct
 - **Total:** ComfyUI lists 124-362 frames (15 s) as H3's trained range; the editor tells you when the timeline is longer.
 - **Gaps under 17 frames** between two clips get a warning: the model has very little room to join them.
 - **Prompt:** describe the whole video, with the times of the timeline.
-- **With Long Generation:** the kept parts stay frozen in every window. Write the prompt as a timeline with a first line for the kept opening (`[0s-3.6s] ...`), because lines that start before the opening ends are left out, and so is the first line whatever its time. Without a timeline every window is told the whole prompt, so a spoken line is repeated. A gap that fits in one window joins best.
+- **With Long Generation:** the kept parts stay frozen in every window. Write the prompt as a timeline, with the times of the editor. Lines that lie mostly in the kept opening are left out; a line that starts there but lies mostly in the part to make starts where that part does, so the times need not match exactly. Without a timeline every window is told the whole prompt, so a spoken line is repeated. A gap that fits in one window joins best.
 - Frozen parts go through the VAE once and come back very slightly softer, as with Extend Video.
 
 ## Long Generation node (text / image to video)
