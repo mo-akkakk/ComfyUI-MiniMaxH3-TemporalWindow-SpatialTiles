@@ -19,9 +19,15 @@ Long and high-resolution video-to-video for the **open-weights MiniMax H3** in n
 
 Both work in stage 1 (full denoise) and stage 2 (low-denoise refine).
 
-The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Extend Video** (extend an existing clip after it, before it or both, the clip kept as it is, see [Extend Video node](#extend-video-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
+The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Extend Video** (extend an existing clip after it, before it or both, the clip kept as it is, see [Extend Video node](#extend-video-node)), **Minimax H3 Video Regenerate/Extend** (cut videos on a timeline and regenerate only the parts you choose, see [Video Regenerate/Extend node](#video-regenerateextend-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
 
 ## What's new
+
+**1.15.0**
+- New node: **Minimax H3 Video Regenerate/Extend** — cut your videos on a timeline and regenerate only the parts you choose. See [Video Regenerate/Extend node](#video-regenerateextend-node).
+- Long Generation: new **`look_lock`** — against the slow drift of colour and brightness over many windows. Each finished window is compared with the first window of its shot, and its shift in colour and light is taken off before the next window carries on from it. Made for one long shot. Off by default, and no extra time or VRAM to speak of. See [Look lock](#look-lock).
+- `auto_windows`: a line too long for one window was cut in two, and the second window was told nothing at all, so H3 filled it with something of its own (extra speech, other people, another shot). It is now told that the same shot goes on, without speech. For a spoken line, the console also says which `window_frames` keeps it whole.
+- Long Generation: new **`keystone_strength`** for `keystone`. `normal` (default) is the keystone as it was; `strong` shows each later window the opening of window 1 in place of all its carried frames except the last 8.
 
 **1.14.0**
 - Long Generation: new **`memory_frames`** — later windows are given stills from earlier in the video as reference pictures, so they remember people, clothes and places that are no longer in the carried frames. Connect the video VAE to the node's new `vae` input so the text encoder sees the stills too. Off by default. See [Memory](#memory).
@@ -331,6 +337,33 @@ Load Video --frames--> video,   --audio--> audio  (+ vae, audio_vae)
 
 **Use your original footage for the clip part.** The frozen frames go through the VAE once (encoded, then decoded with the rest), so they come back very slightly softer than your original — like re-saving a JPEG. In the edit, use your original clip from `clip_start` for `frozen_frames` frames and the generated video around it: the cuts line up in timing and motion.
 
+## Video Regenerate/Extend node
+
+**Minimax H3 Video Regenerate/Extend (mo-akkakk)** regenerates parts of your videos, or makes them longer, and keeps the rest. It freezes footage the same way as Extend Video, but you lay it out on a timeline instead of typing frame numbers.
+
+```
+MiniMax H3 Image to Video (or Reference to Video) --latent--> Minimax H3 Video Regenerate/Extend --latent--> KSampler / SamplerCustomAdvanced
+Load Video --frames--> video_1,   --audio--> audio_1   (+ vae, audio_vae)
+```
+
+1. Connect up to 9 videos (24 fps) and their sound, then click **Open timeline editor**. Only the nodes your videos come from run (such as Load Video); the `latent`, the models and the rest of the workflow do not. If something is already running, it waits for it. While the videos are the same, it opens again at once.
+2. Put the playhead where you want a cut and click **Split at playhead**. Select the part to redo and click **Regenerate this part**: it becomes an orange gap, which H3 fills with new picture and sound. Green parts are frozen.
+3. Every video has its own track, as in editing software, the highest number on top. Where clips on two tracks overlap, the higher track is used; the covered part of the lower one is dimmed. **Add whole, at the white line** puts a video on its track once more.
+4. Drag a clip to move it, or its edges to trim it. Click a gap to remove it. **First frame used** changes which footage a part shows without moving it, on any frame.
+5. **Save**, then run the workflow. Every edit is stored in the node as you make it, so it is still there when you open the editor again, and it is saved with the workflow. **Reset** puts the whole input videos back, each on its track, one after another (Undo brings your cuts back). **Cancel** goes back to the timeline as it was when you opened the editor.
+
+**Regenerate this part** takes the part out of every track. **Remove from this track** takes out only that clip, so a clip under it is used instead.
+
+Keys: Space plays, S splits, Delete removes the selected clip from its track, Ctrl+Z undoes, the arrow keys step one frame (17 with Shift).
+
+- **Snapping:** clips start on H3's 17-frame blocks and are 17k or 17k+5 frames long, so a cut goes to the nearest of those places. A clip that touches the next one is 17k; the last clip in the video is 17k+5.
+- **Length:** the timeline sets the length of the video, so the length on Image to Video does not matter. Leave its `last_frame` empty (it would be placed by that other length). A reference video in Reference to Video is still cut to that length.
+- **Total:** ComfyUI lists 124-362 frames (15 s) as H3's trained range; the editor tells you when the timeline is longer.
+- **Gaps under 17 frames** between two clips get a warning: the model has very little room to join them.
+- **Prompt:** describe the whole video, with the times of the timeline.
+- **With Long Generation:** the kept parts stay frozen in every window. Write the prompt as a timeline with a first line for the kept opening (`[0s-3.6s] ...`), because lines that start before the opening ends are left out, and so is the first line whatever its time. Without a timeline every window is told the whole prompt, so a spoken line is repeated. A gap that fits in one window joins best.
+- Frozen parts go through the VAE once and come back very slightly softer, as with Extend Video.
+
 ## Long Generation node (text / image to video)
 
 **Minimax H3 Long Generation (mo-akkakk)** makes long videos from text, a first frame, or first and last frames — no reference video needed. Like the V2V node, it samples overlapping windows one after another, and each window continues from the previous window's finished frames, so the picture stays sharp and the character stays the same. What it adds is a **timeline**: each window is told only its own part of the story, so the story moves on instead of restarting every window.
@@ -403,7 +436,7 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 #### Auto windows
 
 With **`auto_windows`** on, the windows follow your timeline instead of a fixed length: each line gets a window of its own, as long as that line (plus the frames carried in). A short action gets a short window, and every action or sentence is made whole inside one window instead of being cut at a window join.
-- **`window_frames` is the longest window.** A line longer than that is split into windows of that length plus a shorter one for the rest.
+- **`window_frames` is the longest window.** A line longer than that is split into windows of that length plus a shorter one for the rest. Only the first of them is told the line; the others are told that the same shot goes on and nobody speaks. For a spoken line it is better not to split it: the console says which `window_frames` keeps it whole (if your VRAM allows it).
 - **Windows still carry on from each other** (prefix or carry_frames, skip_tail, keystone), exactly as with fixed windows.
 - **Each window ends just before the next line starts**, on H3's grid (window lengths are 17k+5 frames), so a window may end up to 16 frames before its line ends. The next line then starts right there, so no frames are left without a line.
 - **A line under about 17 frames joins the next one** — a window that short would only add a join.
@@ -449,6 +482,15 @@ A window only sees its prompt, your reference pictures and the frames carried in
 
 Both are made for **Reference to Video** (the ref2va model). The console lists what each window remembers.
 
+#### Look lock
+
+Every window continues from frames the model made itself, so a small shift in colour or brightness is handed on and grows from window to window. **`look_lock`** measures that shift after each window, against the first window of the shot (the only one made before any drift), and takes it off before the next window starts.
+- **Best for one long shot with about the same framing**, from the third or fourth window on. It has nothing to do in a video with one window.
+- **With `hard_cuts`** each shot is held to its own first window, so it only helps shots that are longer than one window. Nothing is matched across a cut.
+- **It leaves a window alone** when the framing is different from the shot's first window (the camera moved on, or H3 cut to something else), when the light or colour changes a lot at once, and when the window holds a guide picture, a last image or a kept clip of yours. The console says for each window what was corrected, or why not.
+- **Turn it off for a slow change of light you want**, such as a sunset: it cannot tell that from drift.
+- It corrects colour and brightness only, not sharpness, faces or sound. `keystone` works on the same drift from the other side (it changes what the model looks at), and the two can be used together. Works with both `carry_mode`s.
+
 ### Settings
 
 | Setting | What it does |
@@ -470,6 +512,8 @@ Both are made for **Reference to Video** (the ref2va model). The console lists w
 | `memory_frames` | `0` = off. How many stills from earlier in the video each later window is given as reference pictures. See [Memory](#memory). |
 | `voice_memory` | Off by default. Someone who speaks again in a later window is given their own earlier voice as reference audio. See [Memory](#memory). |
 | `vae` (input) | The video VAE, only for `memory_frames`: lets the text encoder see the stills. |
+| `look_lock` | Off by default. Pulls each later window's colour and brightness back to the first window of its shot, against slow drift. Best for one long shot. See [Look lock](#look-lock). |
+| `keystone_strength` | Only with `keystone` on. `normal` (default): one frame of window 1 is shown. `strong`: the opening of window 1 is shown in place of all carried frames except the last 8, which keep the motion going. It holds the look and sharpness more firmly, but movement, pose or lips can jump at a window join. Use it with `carry_prefix_frames` of 22 or more; with 5 it is the same as `normal` in most windows. |
 
 There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 

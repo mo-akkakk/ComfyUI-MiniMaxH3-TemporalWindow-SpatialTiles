@@ -4,11 +4,13 @@
 """
 
 import copy
+import json
 import math
 import importlib
 import os
 import sys
 import tempfile
+import types
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 sys.path.insert(0, ROOT)
@@ -39,7 +41,9 @@ pack = importlib.import_module(os.path.basename(PACK))
 hw = importlib.import_module(os.path.basename(PACK) + ".h3_windows")
 hg = importlib.import_module(os.path.basename(PACK) + ".h3_guides")
 hm = importlib.import_module(os.path.basename(PACK) + ".h3_memory")
+hl = importlib.import_module(os.path.basename(PACK) + ".h3_look")
 pack_ext = importlib.import_module(os.path.basename(PACK) + ".h3_extend")
+htl = importlib.import_module(os.path.basename(PACK) + ".h3_timeline")
 
 TEXT_DIM = 64
 FAILS = []
@@ -882,10 +886,11 @@ def test_long_generation_prefix(model):
     ok &= names == ["model", "clip", "prompt_schedule", "continuous_shot", "window_frames", "short_final_window",
                     "min_final_window_frames", "carry_mode", "carry_prefix_frames", "overlap_frames", "first_last_images",
                     "skip_tail", "keystone", "keystone_step", "audio_fade_frames", "hard_cuts", "auto_windows",
-                    "memory_frames", "voice_memory", "vae"]
+                    "memory_frames", "voice_memory", "vae", "look_lock",
+                    "keystone_strength"]
     ok &= dflt["skip_tail"] is False and dflt["keystone"] is False and dflt["audio_fade_frames"] == 0
     ok &= dflt["hard_cuts"] is False and dflt["auto_windows"] is False
-    ok &= dflt["memory_frames"] == 0 and dflt["voice_memory"] is False
+    ok &= dflt["memory_frames"] == 0 and dflt["voice_memory"] is False and dflt["look_lock"] is False and dflt["keystone_strength"] == "normal"
     ok &= dflt["carry_mode"] == "prefix" and dflt["carry_prefix_frames"] == 39
     check("long generation: settings in the new order, no carry_overlap switch (always on), prefix 39 by default", bool(ok))
 
@@ -1179,6 +1184,69 @@ def test_keystone(model):
     m3 = longgen(model, keystone=True, carry_mode="carry_frames", overlap_frames=22)
     out3 = run(m3, pos, lat, sigmas)[0]["samples"].unbind()
     check("keystone with carry_frames: not used (prefix only), runs normally", bool(torch.isfinite(out3[0]).all()))
+
+
+def test_keystone_strong(model):
+    W, H, N = 384, 256, 175
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 3)
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    windows = hw.plan_windows(lat["samples"].unbind()[0].shape[2], 56, 22)
+    import comfy.ldm.minimax.model as mm
+    aug = getattr(mm, "VISUAL_COND_TIMESTEP", 1.0)
+
+    def shown(**kw):
+        """The result, the window pieces, and what each model call was shown minus what the sampler held."""
+        m = longgen(model, keystone=True, keystone_step=1, **kw)
+        holder = [w_ for w_ in m.wrappers[comfy.patcher_extension.WrappersMP.OUTER_SAMPLE].values()][0][0]
+        calls, held = [], []
+
+        def video(x, kwargs):
+            return comfy.utils.unpack_latents(x, kwargs["latent_shapes"])[0].detach().float().cpu().clone()
+
+        def outer(executor, x, t, *a, **k):
+            held.append(video(x, k))
+            return executor(x, t, *a, **k)
+
+        def inner(executor, x, t, *a, **k):
+            if holder.key_state is not None:
+                opts = a[3] if len(a) > 3 else k.get("transformer_options", {})
+                calls.append((id(holder.key_state), hg.current_step(t, opts), video(x, k) - held[-1]))
+            return executor(x, t, *a, **k)
+        AM = comfy.patcher_extension.WrappersMP.APPLY_MODEL
+        ks = m.wrappers[AM][hw.KEYSTONE_KEY]
+        m.remove_wrappers_with_key(AM, hw.KEYSTONE_KEY)
+        m.add_wrapper_with_key(AM, "spy_outer", outer)
+        for w_ in ks:
+            m.add_wrapper_with_key(AM, hw.KEYSTONE_KEY, w_)
+        m.add_wrapper_with_key(AM, "spy_inner", inner)
+        out, pieces = sample_pieces(m, pos, lat, sigmas)
+        return out, pieces, calls
+
+    out, pieces, calls = shown(keystone_strength="strong")
+    n = hw.tokens_for_frames(22) - 2
+    per = len(calls) // (len(windows) - 1)
+    ok = len(calls) == per * (len(windows) - 1) and per >= 3
+    for k in range(1, len(windows)):
+        t0 = windows[k][0]
+        held = max(a + b for a, b in windows[:k]) - t0
+        n = max(1, held - 2)
+        real, key = pieces[k]["lat"][0].float(), out[0].float()
+        for _, step, diff in calls[(k - 1) * per:k * per]:
+            want = torch.zeros_like(diff)
+            if step >= 1:
+                want[:, :, :n] = aug * (key[:, :, :n] - real[:, :, :n])
+            ok &= torch.allclose(diff, want, atol=1e-3)
+        ok &= torch.allclose(pieces[k]["out"][0][:, :, :held].float(), real[:, :, :held], atol=1e-4)
+    check("keystone_strength strong: the model sees window 1's opening in place of all carried frames but the last 8; the "
+          "window's real frames stay in the result", bool(ok))
+    a, b = shown()[0], shown(keystone_strength="normal")[0]
+    check("keystone_strength: normal is the default and strong gives another result",
+          torch.equal(a[0], b[0]) and not torch.allclose(a[0], out[0], atol=1e-4))
+    a, b = (shown(keystone_strength=s, carry_prefix_frames=5)[0] for s in ("normal", "strong"))
+    short = hw.plan_windows(a[0].shape[2], 56, 5)
+    end = sum(short[-2])                 # the last window is pulled back to full length, so it carries more
+    check("keystone_strength strong: with 5 carried frames the last ones stay real, so it is the normal keystone",
+          max(x + y for x, y in short[:-1]) - short[-1][0] > 2 and torch.allclose(a[0][:, :, :end], b[0][:, :, :end], atol=1e-5))
 
 
 def test_audio_fade(model):
@@ -1492,6 +1560,51 @@ def test_memory_timing():
           "keeps its time", ok)
 
 
+def test_split_line():
+    """auto_windows, a line longer than window_frames: the windows after the first are told that the shot goes on."""
+    text = ("<Picture 1> is the father. <Picture 2> is the mother.\n[0s-1s] The family is eating.\n"
+            "[0s-3.5s] Close-up of the father from <Picture 1>. <Subject 1> (S1) says, <d>[English] Not anymore.</d>\n"
+            "[3.5s-8s] Hard cut. Close-up of the mother from <Picture 2>. <Subject 2> (S2) says, <d>[English] Our home.</d>\n"
+            "[8s-10s] Close-up of the son.")
+    T = hw.tokens_for_frames(243)
+
+    def go(prompt, window, auto=True, frozen=0, T=T, ov=39):
+        lines = [round(s * 24) for s, _, _ in hw.split_timeline(prompt)[1][1:]]
+        windows = hw.plan_auto_windows(T, lines, window, ov) if auto else hw.plan_windows(T, window, ov)
+        w = hw.WindowsWrapper(window, ov, True, 0, 0, 0, False, schedule=[], carry_mode="prefix", auto_windows=auto)
+        said, orig = [], hw.logging.warning
+        hw.logging.warning = lambda m, *a: said.append(m)
+        try:
+            gen = w.generation_state(windows, {"positive": [{hw.TEXT_SOURCE: {"text": prompt, "items": []}}]}, T, frozen)
+        finally:
+            hw.logging.warning = orig
+        F = hw.frames_for_tokens
+        return [gen["compose"](prompt, F(a), F(a + b) - F(a)) for a, b in windows], said
+    told, said = go(text, 124)
+    ok = len(told) == 4 and "Our home" in told[1] and "goes on" not in told[0] + told[1] + told[3]
+    ok &= ("Timeline:\n[1.6s-3s] The same shot goes on without a cut, with the same framing and only the people already in "
+           "it. It still shows: Close-up of the mother from <Picture 2>. Nobody speaks.") in told[2]
+    ok &= "Our home" not in told[2] and "Hard cut" not in told[2].split("Timeline:")[1]
+    ok &= len(said) == 1 and "window_frames 158 keeps it whole" in said[0]
+    check("auto_windows: the second part of a split line is told that the shot goes on without speech, and the console "
+          "names the window_frames that keeps it whole", ok, "" if ok else "{} {}".format(told, said))
+    told, said = go(text, 158)
+    check("auto_windows: with that window_frames the line stays whole and nothing is added",
+          len(told) == 3 and not said and not any("goes on" in t for t in told))
+    # only auto_windows; lines kept by an Extend Video clip, and time that no line covers, are as before
+    ok = not any("goes on" in t for t in go(text, 124, auto=False)[0])
+    ok &= not any("goes on" in t for t in go("Scene.\n[0s-9s] He walks.", 124, frozen=39)[0])
+    ok &= sum("goes on" in t for t in go("Scene.\n[0s-4s] He walks.", 90)[0]) == 1
+    told, said = go("Scene.\n[0s-10s] He walks along the street", 90)
+    ok &= not said and len(told) > 2 and all("It still shows: He walks along the street. Nobody" in t for t in told[1:])
+    ok &= hw.going_on_text("The mother from <Picture 2> says, \"Hi. Yes!\"").endswith("It still shows: <Picture 2>. Nobody speaks.")
+    ok &= "shows: a close-up of her. Nobody" in hw.going_on_text(
+        "The shot opens directly on a close-up of her. She puts her fork down. She says, <d>a</d> She nods.")
+    ok &= hw.going_on_text("she says <d>a</d>").endswith("already in it. Nobody speaks.")
+    check("auto_windows: a long line without speech goes on too; fixed windows, frozen clips and lines that ended are "
+          "as before", ok, "" if ok else str(told))
+
+
 def test_no_lost_lines():
     """Wherever a line starts, some window is told it, and only one: also when it starts right at a window join."""
     F, lost, twice, n = hw.frames_for_tokens, [], [], 0
@@ -1508,7 +1621,8 @@ def test_no_lost_lines():
                 gen = w.generation_state(windows, conds, T)
             finally:
                 hw.logging.root.level = level
-            told = sum("bbb" in gen["compose"](text, F(a), F(a + b) - F(a)) for a, b in windows)
+            told = sum(any("bbb" in x and "goes on" not in x for x in gen["compose"](text, F(a), F(a + b) - F(a)).splitlines())
+                       for a, b in windows)
             n += 1
             lost += [(frames, auto, s)] if told == 0 else []
             twice += [(frames, auto, s)] if told > 1 else []
@@ -1641,6 +1755,83 @@ def test_extend_multi(model):
           bad == 2 and two_start[2] == 243 - 56)
 
 
+def timeline(total, *clips):
+    # "tracks" is the editor's own copy, here with a clip that a higher track covers: it must not be used
+    clips = [dict(zip(("src", "in", "start", "len"), c)) for c in clips]
+    return json.dumps({"version": 2, "total": total, "clips": clips,
+                       "tracks": clips + [{"src": 1, "in": 0, "start": 0, "len": 17}]})
+
+
+def test_timeline(model):
+    W, H = 384, 256
+    # the latent has another length (124) than the timeline (277): the node makes it the timeline's
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, 124).result[:2]
+    v1, v2 = torch.rand(243, H, W, 3), torch.rand(100, H, W, 3)
+    a1 = {"waveform": torch.rand(1, 2, 32000 * 11), "sample_rate": 32000}
+    parts = [(1, 0, 0, 102), (1, 160, 153, 34), (2, 7, 221, 56)]
+    node = pack.MiniMaxH3TimelineEditor
+    out = node.execute(lat, FakeVAE(), FakeAudioVAE(), {"video_1": v1, "video_2": v2}, {"audio_1": a1},
+                       timeline(277, *parts)).result[0]
+    v, au = out["samples"].unbind()
+    mv, ma = out["noise_mask"].unbind()
+    want_v, want_a = h3._empty_av_latent(W, H, 277)[0]["samples"].unbind()
+    ok = v.shape == want_v.shape and au.shape == want_a.shape and lat["samples"].unbind()[0].shape[2] == 37
+    frozen = 0
+    for src, first, start, n in parts:
+        clip = (v1 if src == 1 else v2)[first:first + n]
+        t0, tk = start // 17 * 5, pack_ext.clip_tokens(n)
+        ok &= torch.equal(v[:, :, t0:t0 + tk], pack_ext.encode_clip(FakeVAE(), clip, n)[:, :, :tk])
+        ok &= float(mv[:, :, t0:t0 + tk].max()) == 0
+        b0, b1 = hw.audio_ticks(start), hw.audio_ticks(start + n)
+        ok &= float(ma[..., b0:b1].max()) == 0 if src == 1 else float(ma[..., b0:b1].min()) == 1
+        frozen += tk
+    ok &= float(mv.sum()) == (mv.shape[2] - frozen) * mv.shape[-1] * mv.shape[-2]
+    done = run(model, pos, out, comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2))[0]["samples"].unbind()
+    keep = (mv[0, 0, :, 0, 0] == 0)
+    ok &= torch.allclose(done[0][:, :, keep].float(), v[:, :, keep].float(), atol=1e-4)
+    ok &= bool(done[0][:, :, ~keep].abs().amax(dim=(0, 1, 3, 4)).min() > 0)
+    check("Video Regenerate/Extend: 3 parts of 2 videos frozen at their places with their sound, the gaps generated, and the "
+          "length taken from the timeline", bool(ok))
+    part = htl.audio_part({"waveform": torch.arange(32000 * 11).view(1, 1, -1), "sample_rate": 32000}, 48, 24)["waveform"]
+    check("Video Regenerate/Extend: a part's sound starts at its own first frame", int(part[0, 0, 0]) == 64000 and part.shape[-1] == 64000)
+    refused = 0
+    for text, words in (("", "no timeline yet"), ("{", "cannot be read"), (timeline(243, (1, 0, 0, 243)), "nothing to generate"),
+                        (timeline(276, (1, 0, 0, 102)), "17k+5"), (timeline(277, (1, 0, 5, 102)), "17-frame blocks"),
+                        (timeline(277, (1, 0, 0, 100)), "17-frame blocks"), (timeline(277, (1, 0, 0, 102), (2, 0, 85, 34)), "overlaps"),
+                        (timeline(277, (2, 60, 0, 51)), "only 100"), (timeline(277, (3, 0, 0, 51)), "not connected"),
+                        (timeline(124, (1, 0, 85, 51)), "past the end")):
+        try:
+            node.execute(lat, FakeVAE(), None, {"video_1": v1, "video_2": v2}, None, text)
+        except ValueError as e:
+            refused += words in str(e)
+    check("Video Regenerate/Extend: a timeline that cannot work is refused with the reason", refused == 10, "{}/10".format(refused))
+
+
+def test_timeline_read():
+    import av
+    import folder_paths
+    with tempfile.TemporaryDirectory() as d:
+        old = folder_paths.get_temp_directory()
+        folder_paths.set_temp_directory(d)
+        try:
+            ramp = torch.linspace(0, 1, 60).view(-1, 1, 1, 1).expand(60, 270, 481, 3)
+            wave = torch.zeros(1, 1, 44100 * 3)
+            wave[..., 44100:88200] = 0.5
+            info = pack.MiniMaxH3TimelineRead.execute({"video_1": ramp, "video_2": ramp[:1]},
+                                                      {"audio_1": {"waveform": wave, "sample_rate": 44100}}).ui["h3_timeline"]
+            path = os.path.join(d, info[0]["subfolder"], info[0]["proxy"])
+            with av.open(path) as f:
+                shades = [float(x.to_ndarray(format="gray").mean()) for x in f.decode(video=0)]
+            with av.open(path) as f:
+                sound = sum(x.samples for x in f.decode(audio=0)) / 48000
+        finally:
+            folder_paths.set_temp_directory(old)
+    p = info[0]["peaks"]
+    check("Video Regenerate/Extend, reading: every frame in order in the small copy, its sound, and the waveform",
+          len(shades) == 60 and shades == sorted(shades) and abs(sound - 2.5) < 0.1 and [i["frames"] for i in info] == [60, 1]
+          and p[10] == 0 and p[30] == 0.5 and p[50] == 0 and info[1]["peaks"] is None, "{} {}".format(len(shades), sound))
+
+
 def test_ref_hires(model):
     W0, H0, N = 1536, 864, 22
     vid = torch.rand(N, H0, W0, 3)
@@ -1690,6 +1881,135 @@ def test_ref_hires(model):
           sorted(calls) == sorted([(1, 512, 512), (N, 864, 1536)]))
 
 
+def drifting_run(windows=4, step=0.12, scenes=None, jump=None, conds=None, mask=None, lat_v=None, **kw):
+    """The window loop with a stand-in for the model: every window shows its scene (plus a little noise and a moving
+    subject) in the look of the frames it is given, shifted a bit further. Returns (video, clean video, pieces)."""
+    H, W = 24, 40
+    kw = dict(dict(carry_mode="prefix", look_lock=True), **kw)
+    prefix = kw["carry_mode"] == "prefix"
+    T = 17 + (windows - 1) * 10                               # 56-frame windows that share 22 frames (7 latents)
+    vshape, ashape = torch.Size((1, 24, T, H, W)), torch.Size((1, 32, 2, hw.audio_ticks(hw.frames_for_tokens(T))))
+    g = torch.Generator().manual_seed(11)
+    layouts = [torch.nn.functional.interpolate(torch.randn(1, 24, 6, 10, generator=g), size=(H, W), mode="bicubic")[:, :, None]
+               for _ in range(2)]
+    direction = torch.randn(24, generator=g)
+    direction = (direction / direction.pow(2).mean().sqrt()).view(1, -1, 1, 1, 1)
+    scenes = scenes or (lambda t0: 0)
+    clean = torch.zeros(vshape)
+    pieces = []
+
+    class Guider:
+        pass
+
+    class Run:
+        class_obj = Guider()
+
+        def __call__(self, noise, latent, sampler, sigmas, mask, callback, disable, seed, latent_shapes=None):
+            v, a = comfy.utils.unpack_latents(latent, latent_shapes)[:2]
+            m = comfy.utils.unpack_latents(mask, latent_shapes)[0] if mask is not None else torch.ones_like(v)
+            k = len(pieces)
+            t0 = plan[k][0]
+            true = layouts[scenes(t0)].expand(-1, -1, v.shape[2], -1, -1).clone()
+            true += torch.randn(true.shape, generator=torch.Generator().manual_seed(k)) * 0.05
+            true[:, :, :, 8:20, 4 + 2 * k:12 + 2 * k] = 1.0                           # the subject, moved a little
+            held = 7 if prefix and t0 and t0 not in kw.get("cuts", ()) else 0
+            before = (v[:, :, held - 1:held] - clean[:, :, t0 + held - 1:t0 + held]).mean(dim=(0, 2, 3, 4)).view(1, -1, 1, 1, 1) if held else (
+                direction * step * k if t0 not in kw.get("cuts", ()) else 0)
+            out = true + before + (direction * step if held else 0) + (direction * jump[1] if jump and k >= jump[0] and (k == jump[0] or not held) else 0)
+            out = v * (1 - m) + out * m
+            new = slice(held, None)
+            clean[:, :, t0:t0 + v.shape[2]][:, :, new] = true[:, :, new]
+            pieces.append({"in": v.clone(), "mask": m.clone(), "out": out.clone(), "t0": t0})
+            return comfy.utils.pack_latents([out, a])[0]
+    ex = Run()
+    ex.class_obj.conds = {"positive": [conds or {}]}
+    ex.class_obj.model_patcher = types.SimpleNamespace(load_device=torch.device("cpu"))
+    wrap = hw.WindowsWrapper(56, 22, True, 0, 0, 0, False, carry_mode=kw["carry_mode"], look_lock=kw["look_lock"])
+    plan = hw.plan_windows(T, 56, 22)
+    if kw.get("cuts"):
+        wrap.hard_cuts, wrap.schedule = True, []
+        orig, hw.plan_shots = hw.plan_shots, lambda entries, t: [(c, 1) for c in kw["cuts"]]
+        orig_w, hw.plan_shot_windows = hw.plan_shot_windows, lambda *a: (plan, set(kw["cuts"]))
+        wrap.generation_state = lambda *a: None
+        wrap.plan_memory = lambda *a: {}
+    zeros = comfy.utils.pack_latents([lat_v if lat_v is not None else torch.zeros(vshape), torch.zeros(ashape)])[0]
+    m_ = comfy.utils.pack_latents([mask.expand(vshape), torch.ones(ashape)])[0] if mask is not None else None
+    try:
+        out = wrap(ex, zeros, zeros, None, torch.tensor([1.0, 0.0]), m_, latent_shapes=[vshape, ashape])
+    finally:
+        if kw.get("cuts"):
+            hw.plan_shots, hw.plan_shot_windows = orig, orig_w
+    return comfy.utils.unpack_latents(out, [vshape, ashape])[0], clean, pieces
+
+
+def test_look_lock():
+    def off_by(out, clean, a, b=None):
+        return float((out - clean)[:, :, a:b].mean(dim=(0, 2, 3, 4)).pow(2).mean().sqrt())
+
+    out0, clean, _ = drifting_run(windows=6, look_lock=False)
+    out, clean1, pieces = drifting_run(windows=6)
+    a, b = off_by(out0, clean, -10), off_by(out, clean1, -6)
+    check("look lock: drift that builds up over 6 windows ({:.2f}) is pulled back ({:.2f})".format(a, b), a > 0.5 and b < 0.05)
+    # one window only: the first is the reference and is never touched
+    check("look lock: the first window is unchanged", torch.allclose(out[:, :, :17], pieces[0]["out"], atol=1e-5))
+    ok = True
+    for p in pieces[1:]:
+        ok &= bool((p["mask"][:, :, :7] == 0).all()) and torch.allclose(p["in"][:, :, :7], out[:, :, p["t0"]:p["t0"] + 7], atol=1e-5)
+    check("look lock (prefix): the next window carries the corrected frames, and they stay exactly as they are", ok)
+    d = (out - clean1)[:, :, 17:27].mean(dim=(0, 3, 4)).pow(2).mean(0).sqrt()
+    check("look lock (prefix): the correction comes in over the first new frames, without a jump",
+          bool((d[:5].diff() < 0.01).all()) and float(d[0]) > float(d[4]))
+    out0, clean, _ = drifting_run(windows=4, carry_mode="guide", look_lock=False)
+    out, clean1, _ = drifting_run(windows=4, carry_mode="guide", step=0.06)
+    b = off_by(out, clean1, -6)
+    check("look lock (carry_frames): drift is pulled back too ({:.2f} -> {:.2f})".format(off_by(out0, clean, -6), b), b < 0.05)
+
+    # left alone: another framing, a sudden change of light, a guide picture or frozen clip of the user's
+    same = lambda **k: torch.equal(drifting_run(windows=2, **k)[0], drifting_run(windows=2, look_lock=False, **k)[0])
+    check("look lock leaves a differently framed window alone", same(scenes=lambda t0: int(t0 > 0)))
+    check("look lock leaves a sudden change of light alone", same(jump=(1, 0.4)))
+    guide = {"minimax_keyframes": [{"resolved_frame_index": 85, "latent": torch.zeros(1, 24, 1, 24, 40)}]}
+    check("look lock leaves a window with a guide picture alone", same(conds=guide))
+    start = {"minimax_keyframes": [{"resolved_frame_index": 0, "latent": torch.zeros(1, 24, 1, 24, 40)}]}
+    check("look lock: a guide in the first window does not stop the second", not same(conds=start))
+    mask = torch.ones(1, 1, 27, 24, 40)
+    mask[:, :, 20:] = 0
+    check("look lock leaves a window with a frozen clip alone", same(mask=mask, lat_v=torch.full((1, 24, 27, 24, 40), 0.3)))
+
+    # a cut: the new shot is not pulled to the old one, and the window after it is held to the new shot
+    kw = dict(windows=4, cuts=(20,), scenes=lambda t0: int(t0 >= 20))
+    out0, _, _ = drifting_run(look_lock=False, **kw)
+    out, clean, pieces = drifting_run(**kw)
+    ok = torch.allclose(out[:, :, 20:37], pieces[2]["out"], atol=1e-5) and off_by(out, clean, -6) < off_by(out0, clean, -6) / 3
+    check("look lock with hard cuts: each shot is held to its own first window", ok)
+
+    # short windows and small pictures
+    ref = hl.reference(torch.randn(1, 24, 7, 8, 8), 0)
+    win = torch.randn(1, 24, 4, 8, 8)
+    ok = torch.isfinite(hl.lock(win, 5, 2, ref, True)[0]).all() and torch.equal(hl.lock(win, 5, 4, ref, True)[0], win)
+    check("look lock: very short windows and small pictures work", bool(ok))
+
+
+def test_look_lock_sampling(model):
+    W, H, N = 384, 256, 175
+    sigmas = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 2)
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    limits, hl.ALIKE, hl.SHIFT = (hl.ALIKE, hl.SHIFT), (-2.0, -1.5), (50.0, 60.0)     # the tiny model draws noise
+    try:
+        out, pieces = sample_pieces(longgen(model, look_lock=True), pos, lat, sigmas)
+    finally:
+        hl.ALIKE, hl.SHIFT = limits
+    windows = hw.plan_windows(lat["samples"].unbind()[0].shape[2], 56, 22)
+    ok, changed = len(pieces) == len(windows), 0
+    for k in range(1, len(windows)):
+        t0 = windows[k][0]
+        ck = windows[k - 1][0] + windows[k - 1][1] - t0
+        ok &= torch.allclose(pieces[k]["lat"][0][:, :, :ck].float(), out[0][:, :, t0:t0 + ck].float(), atol=1e-4)
+        changed += not torch.allclose(pieces[k]["out"][0][:, :, ck:].float(), out[0][:, :, t0 + ck:t0 + windows[k][1]].float(), atol=1e-4)
+    check("look lock through the node: every later window is corrected before the next one carries on from it",
+          bool(ok) and changed == len(windows) - 1)
+
+
 if __name__ == "__main__":
 
 
@@ -1702,6 +2022,9 @@ if __name__ == "__main__":
     test_memory_planning()
     test_memory_timing()
     test_no_lost_lines()
+    test_split_line()
+    test_look_lock()
+    test_timeline_read()
     with tempfile.TemporaryDirectory() as d:
         model = tiny_model(os.path.join(d, "tiny_h3.safetensors"))
         test_one_window_is_native(model)
@@ -1726,6 +2049,7 @@ if __name__ == "__main__":
         test_extend_position(model)
         test_skip_tail(model)
         test_keystone(model)
+        test_keystone_strong(model)
         test_audio_fade(model)
         test_extend_latent(model)
         test_hard_cuts(model)
@@ -1734,5 +2058,7 @@ if __name__ == "__main__":
         test_auto_windows(model)
         test_memory(model)
         test_extend_multi(model)
+        test_look_lock_sampling(model)
+        test_timeline(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)

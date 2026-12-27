@@ -5,6 +5,7 @@ import logging
 from .h3_extend import MAX_EXTRA_CLIPS, POSITIONS, freeze_clips
 from .h3_guides import apply_until, keyframe_counts, tag_new_keyframes
 from .h3_refs import BigVideoVAE, set_video_block_sizes
+from .h3_timeline import MAX_VIDEOS, build, read_videos
 from .h3_windows import WindowsWrapper, apply, audio_ticks, parse_schedule, recording_clip
 
 
@@ -211,6 +212,19 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                 io.Vae.Input("vae", optional=True,
                              tooltip="Video VAE, only for memory_frames: turns the stills into pictures for the text encoder. "
                                      "The text encoder and the model are then loaded again for each window that gets stills."),
+                io.Boolean.Input("look_lock", default=False,
+                                 tooltip="Against the slow drift of colour and brightness over many windows: each finished "
+                                         "window is compared with the first one and its shift in colour and light is taken "
+                                         "off before the next window carries on from it. Best for one long shot with about "
+                                         "the same framing. With hard_cuts each shot is held to its own first window. A "
+                                         "window that is framed differently, or whose light changes a lot at once, is left "
+                                         "alone. Turn it off for a slow change of light you want, such as a sunset."),
+                io.Combo.Input("keystone_strength", options=["normal", "strong"], default="normal",
+                               tooltip="Only with keystone on. normal: every later window is shown window 1's first frame in "
+                                       "place of its own first frame. strong: it is shown the opening of window 1 in place "
+                                       "of all its carried frames except the last 8, which keep the motion going. Holds "
+                                       "the look and sharpness more firmly, but the movement, pose or lips can jump at a "
+                                       "window join. Best with carry_prefix_frames 22 or more."),
             ],
             outputs=[io.Model.Output(), io.Clip.Output()],
         )
@@ -219,7 +233,8 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
     def execute(cls, model, prompt_schedule, continuous_shot, window_frames, short_final_window, min_final_window_frames,
                 carry_mode, carry_prefix_frames, overlap_frames, first_last_images="own_window", skip_tail=False,
                 keystone=False, keystone_step=1, audio_fade_frames=0, hard_cuts=False, auto_windows=False,
-                memory_frames=0, voice_memory=False, clip=None, vae=None) -> io.NodeOutput:
+                memory_frames=0, voice_memory=False, clip=None, vae=None, look_lock=False,
+                keystone_strength="normal") -> io.NodeOutput:
         if carry_mode == "prefix":
             if carry_prefix_frames >= window_frames:
                 raise ValueError("Minimax H3 Long Generation: carry_prefix_frames ({}) must be less than window_frames ({}), "
@@ -235,7 +250,8 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                                  keystone=keystone, keystone_step=keystone_step,
                                  audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0,
                                  hard_cuts=hard_cuts, auto_windows=auto_windows, memory_frames=memory_frames,
-                                 voice_memory=voice_memory, memory_vae=vae)
+                                 voice_memory=voice_memory, memory_vae=vae, look_lock=look_lock,
+                                 keystone_strength=keystone_strength)
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
 
 
@@ -587,10 +603,79 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
         return io.NodeOutput(out, placed[0][2], placed[0][1])
 
 
+def timeline_videos():
+    """The video_1.. and audio_1.. inputs, the same on both timeline nodes (the editor copies the links across)."""
+    return [
+        io.Autogrow.Input("videos", optional=True, template=io.Autogrow.TemplateNames(
+            input=io.Image.Input("video", optional=True, tooltip="A video for the timeline, at 24 fps. Connect one and the "
+                                                                 "next slot appears."),
+            names=["video_{}".format(k) for k in range(1, MAX_VIDEOS + 1)], min=1)),
+        io.Autogrow.Input("audios", optional=True, template=io.Autogrow.TemplateNames(
+            input=io.Audio.Input("audio", optional=True, tooltip="The sound of the video with the same number."),
+            names=["audio_{}".format(k) for k in range(1, MAX_VIDEOS + 1)], min=1)),
+    ]
+
+
+def numbered(slots):
+    return {int(k.rsplit("_", 1)[-1]): v for k, v in (slots or {}).items() if v is not None}
+
+
+class MiniMaxH3TimelineEditor(io.ComfyNode):
+    """Cut videos on a timeline: the parts you keep are frozen, the gaps are generated."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3TimelineEditor",
+            display_name="Minimax H3 Video Regenerate/Extend (mo-akkakk)",
+            category="model/latent/minimax",
+            search_aliases=["h3 timeline", "h3 timeline editor", "h3 regenerate part", "h3 video editor", "mo-akkakk"],
+            description="Cut your videos on a timeline and regenerate only the parts you choose. Put between Image to Video "
+                        "(or Reference to Video) and the sampler. Open timeline editor reads the videos and opens the editor: "
+                        "split a clip, mark a part to regenerate, move and trim the rest. The parts you keep are frozen with "
+                        "their sound, as in Extend Video, and H3 generates the gaps. The timeline sets the video's length, "
+                        "so the length on Image to Video does not matter; leave its last_frame empty.",
+            inputs=[
+                io.Latent.Input("latent", tooltip="The MiniMax H3 latent from Image to Video, Reference to Video or Empty MiniMax H3 AV Latent. Its width and height are used; the length comes from the timeline."),
+                io.Vae.Input("vae", tooltip="The MiniMax H3 video VAE."),
+                io.Vae.Input("audio_vae", optional=True, tooltip="The MiniMax H3 audio VAE, needed to keep the videos' sound."),
+            ] + timeline_videos() + [
+                io.String.Input("timeline", default="", socketless=True, tooltip="Written by the timeline editor."),
+            ],
+            outputs=[io.Latent.Output(display_name="latent")],
+        )
+
+    @classmethod
+    def execute(cls, latent, vae, audio_vae=None, videos=None, audios=None, timeline="") -> io.NodeOutput:
+        return io.NodeOutput(build(latent, vae, timeline, numbered(videos), numbered(audios), audio_vae))
+
+
+class MiniMaxH3TimelineRead(io.ComfyNode):
+    """Not for use in a workflow: the editor's button queues it to read the videos connected to Video Regenerate/Extend."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="MiniMaxH3TimelineRead",
+            display_name="Minimax H3 Video Regenerate/Extend: read videos (internal) (mo-akkakk)",
+            category="model/latent/minimax",
+            description="Used by the button of Video Regenerate/Extend. You do not need to add it.",
+            is_dev_only=True,
+            is_output_node=True,
+            inputs=timeline_videos(),
+            outputs=[],
+        )
+
+    @classmethod
+    def execute(cls, videos=None, audios=None) -> io.NodeOutput:
+        return io.NodeOutput(ui={"h3_timeline": read_videos(numbered(videos), numbered(audios))})
+
+
 class MiniMaxH3WindowExtension(ComfyExtension):
     async def get_node_list(self):
         return [MiniMaxH3TemporalWindow, MiniMaxH3LongGeneration, MiniMaxH3MultiGuide, MiniMaxH3V2V,
-                MiniMaxH3ReferenceToVideoHiRes, MiniMaxH3ExtendVideo]
+                MiniMaxH3ReferenceToVideoHiRes, MiniMaxH3ExtendVideo, MiniMaxH3TimelineEditor,
+                MiniMaxH3TimelineRead]
 
 
 WEB_DIRECTORY = "./js"  # tile_mode_ui.js: chosen tile_mode's settings only; multi_guide_ui.js: one frame_idx per guide

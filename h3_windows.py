@@ -35,7 +35,7 @@ import comfy.samplers
 import comfy.utils
 from comfy.ldm.minimax.model import FRAME_PER_TOKEN, FRAME_RESCALE
 
-from . import h3_memory
+from . import h3_look, h3_memory
 from .h3_guides import current_step
 
 WRAPPER_KEY = "minimax_h3_windows"
@@ -43,6 +43,7 @@ TEXT_SOURCE = "minimax_h3_text_source"
 CLIP_TOKENS = 5
 FPS = 24
 COLOR_CLAMP = 0.05
+KEYSTONE_KEEP = 2       # strong keystone: how many of the carried latents (8 frames) before the join are shown as they are
 
 
 def frames_for_tokens(t):
@@ -689,7 +690,41 @@ def fmt_s(x):
 MIN_LINE = 0.05
 
 
-def window_timeline(entries, ws, we, new_from=None, snap=0.0):
+SPOKEN = re.compile(r"<d>.*?(?:</d>|$)|\"[^\"]*\"|\u201c[^\u201d]*\u201d", re.IGNORECASE | re.DOTALL)
+
+
+def going_on_text(text):
+    """What a window is told while a line that an earlier window was given still runs: the same shot goes on. A line
+    without speech is repeated, as its action may still be running. Of a line with speech only the first sentence
+    without speech is kept, usually the framing and the person: the rest was done along with the words."""
+    text = shot_text(text)
+    parts = re.split(r"(?<=[.!?\0])\s+", SPOKEN.sub("\0", text))
+    quiet = [p for p in parts if p.strip() and "\0" not in p]
+    seen = " ".join(quiet if len(quiet) == len(parts) else quiet[:1]).strip()
+    seen = re.sub(r"^the (?:shot|scene) (?:opens|starts|begins) (?:directly )?(?:on|with) ", "", seen, flags=re.IGNORECASE)
+    if not seen:
+        seen = " and ".join(dict.fromkeys("<Picture {}>".format(n) for n in h3_memory.PICTURE_TAG.findall(text)))
+    if seen and seen[-1] not in ".!?":
+        seen += "."
+    return ("The same shot goes on without a cut, with the same framing and only the people already in it. "
+            + ("It still shows: " + seen + " " if seen else "") + "Nobody speaks.")
+
+
+def running_line(entries, new_from, since=0.0, snap=0.0):
+    """Index of the line that started before new_from (and not before `since`) and still runs there, or None. None
+    also when another line starts there, up to `snap` seconds later (window_timeline moves that one to new_from)."""
+    out = None
+    if any(-MIN_LINE <= s - new_from <= snap + 1e-6 for s, _, _ in entries[1:]):
+        return None
+    for i, (s, e, _) in enumerate(entries):
+        start = 0.0 if i == 0 else s
+        end = e if e is not None else (entries[i + 1][0] if i + 1 < len(entries) else float("inf"))
+        if start >= since - 1e-6 and new_from - start > MIN_LINE and end - new_from > MIN_LINE:
+            out = i
+    return out
+
+
+def window_timeline(entries, ws, we, new_from=None, snap=0.0, going_on=None):
     """Timeline lines for a window [ws, we) seconds, in the window's own time (it starts at 0 s).
     Every action that falls inside the window is listed, even one that starts near its end, so H3 sees
     what is coming and sets it up inside the same shot instead of cutting to it in the next window.
@@ -699,8 +734,10 @@ def window_timeline(entries, ws, we, new_from=None, snap=0.0):
     An action that starts within MIN_LINE of a window's end is too late for that window, so the next one gets it.
     snap (auto_windows): when the first line still to come starts up to `snap` seconds after new_from, it starts at
     new_from instead. A window can only end on H3's 17-frame grid, so it ends a little before the next line's time;
-    without this, those frames have no line and H3 fills them with something of its own."""
-    lines, first = [], True
+    without this, those frames have no line and H3 fills them with something of its own.
+    going_on (auto_windows): index of the line that an earlier window was told and that still runs at new_from. Until
+    the next line, or its own end, the window is told that this shot goes on (going_on_text)."""
+    lines, first, next_at = [], True, we
     for i, (s, e, text) in enumerate(entries):
         start = 0.0 if i == 0 else s
         if new_from is not None and new_from > ws + 1e-6:
@@ -714,6 +751,12 @@ def window_timeline(entries, ws, we, new_from=None, snap=0.0):
         a, b = max(start, ws), min(end, we)
         if b - a > MIN_LINE:
             lines.append("[{}-{}] {}".format(fmt_s(a - ws), fmt_s(b - ws), text))
+            next_at = min(next_at, a)
+    if going_on is not None:
+        _, e, text = entries[going_on]
+        end = next_at if e is None else min(e, next_at)
+        if end - new_from > MIN_LINE:
+            lines.insert(0, "[{}-{}] {}".format(fmt_s(new_from - ws), fmt_s(end - ws), going_on_text(text)))
     return lines
 
 
@@ -742,7 +785,7 @@ class WindowsWrapper:
                  plate=None, vae=None, plate_scale=1.0, schedule=None, image_policy="own_window", continuous=True,
                  tile_counts=None, carry_frames=0, carry_mode="guide", skip_tail=False, keystone=False,
                  keystone_step=1, audio_fade_ticks=0, hard_cuts=False, auto_windows=False, memory_frames=0,
-                 voice_memory=False, memory_vae=None):
+                 voice_memory=False, memory_vae=None, look_lock=False, keystone_strength="normal"):
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
@@ -770,6 +813,7 @@ class WindowsWrapper:
         # in place of each later window's first frame; the window's real first frame stays in the result
         self.keystone = keystone
         self.keystone_step = keystone_step
+        self.keystone_strong = keystone_strength == "strong"  # not just the first frame: all carried ones but the last
         self.key_state = None             # set per window while it samples; read by KeystoneWrapper
         # prefix mode: the last audio_fade_ticks of the held audio are partly regenerated (mask ramping 0 -> 1), so
         # the sound joins the new part smoothly instead of switching at one tick
@@ -783,6 +827,8 @@ class WindowsWrapper:
         self.memory_frames = memory_frames
         self.voice_memory = voice_memory
         self.memory_vae = memory_vae      # decodes the stills for the text encoder; None = the DiT alone sees them
+        # Long Generation: pull each window's colour and brightness back to its shot's first window (h3_look)
+        self.look_lock = look_lock
         self.warned = set()
 
     def cut_entries(self, guider):
@@ -859,6 +905,12 @@ class WindowsWrapper:
             logging.info("MiniMax H3 Long Generation: frames 0-{} are frozen (Extend Video); actions starting before "
                          "{:.2f} s are left out of the timeline.".format(frozen - 1, frozen / FPS))
 
+        def going_on(entries, f0):
+            """auto_windows: the line a window goes on with (it was too long for the window that was told it)."""
+            if not self.auto_windows or new_at.get(f0, f0) <= f0:
+                return None                        # nothing before this window's new frames
+            return running_line(entries, new_at[f0] / FPS, frozen / FPS, snap)
+
         def compose(prompt, f0, frames):
             key = (prompt, f0, frames)
             if key not in cache:
@@ -869,7 +921,7 @@ class WindowsWrapper:
                 else:
                     cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, (f0 + frames) / FPS,
                                                                           new_at.get(f0, f0) / FPS,
-                                                                          snap), self.continuous)
+                                                                          snap, going_on(entries, f0)), self.continuous)
                 keep = window_pictures(f0)
                 if keep is not None:
                     cache[key] = renumber_pictures(cache[key], keep)
@@ -880,6 +932,22 @@ class WindowsWrapper:
             for src in sources[:1]:
                 logging.info("MiniMax H3 Long Generation: window {} ({:.1f}-{:.1f} s) prompt:\n{}".format(
                     k + 1, f0 / FPS, f1 / FPS, compose(src["text"], f0, f1 - f0)))
+        if self.auto_windows and sources:
+            # a spoken line that is split: say which window_frames keeps it whole
+            split = {}
+            for k, (t0, tn) in enumerate(windows[1:], 1):
+                f0 = frames_for_tokens(t0)
+                entries = shot_entries(self.schedule or split_timeline(sources[0]["text"])[1], f0)
+                i = going_on(entries, f0) if entries else None
+                if i is not None and SPOKEN.search(entries[i][2]):
+                    line = (shot_of(f0), i)
+                    first = split[line][0] if line in split else frames_for_tokens(windows[k - 1][0])
+                    split[line] = (first, frames_for_tokens(t0 + tn), entries[i])
+            for first, end, (s, _, text) in split.values():
+                logging.warning("MiniMax H3 Long Generation: the spoken line at {} is longer than window_frames ({}), so "
+                                "its last part is a window of its own, told to go on without speech. window_frames {} keeps "
+                                "it whole: \"{}\"".format(fmt_s(s), self.window_frames, end - first,
+                                                        text if len(text) <= 80 else text[:77] + "..."))
         img_at = {}
         for lst in conds.values():
             for c in lst:
@@ -978,9 +1046,33 @@ class WindowsWrapper:
         return comfy.utils.pack_latents([lat_w, lat_a])[0], comfy.utils.pack_latents([mask_w, mask_a])[0]
 
     @staticmethod
+    def user_frames(conds, mask_v, t0, t1):
+        """True if the user put a picture or clip of their own into these latent frames: a guide, or frozen frames."""
+        if mask_v is not None and bool((mask_v[:, :, t0:t1] < 1).any()):
+            return True
+        f0, f1 = frames_for_tokens(t0), frames_for_tokens(t1)
+        for lst in conds.values():
+            for c in lst:
+                for kf in c.get("minimax_keyframes") or []:
+                    lat = kf.get("latent")
+                    if lat is not None:
+                        a = kf["resolved_frame_index"]
+                        if a < f1 and a + frames_for_tokens(lat.shape[2]) > f0:
+                            return True
+        return False
+
+    @staticmethod
+    def keystone_frames(key_lat, carry_t):
+        """The clean frames shown in place of the first carried ones. The last KEYSTONE_KEEP carried latents always stay
+        real, as the motion and the join depend on them. Windows start on 17-frame blocks, so frame n of window 1
+        stands in for frame n of any window."""
+        return key_lat[:, :, :max(1, carry_t - KEYSTONE_KEEP)]
+
+    @staticmethod
     def keystone_state(guider, p_lat, shapes, key_lat):
-        """What KeystoneWrapper needs for one window: its real first frame and the keystone, both in the model's
-        latent space (as the sampler holds them)."""
+        """What KeystoneWrapper needs for one window: its real first frame(s) and the keystone in their place, both in
+        the model's latent space (as the sampler holds them)."""
+        n = key_lat.shape[2]
         model = guider.model_patcher.model
         saved = getattr(model, "latent_shapes", None)
         try:
@@ -989,11 +1081,11 @@ class WindowsWrapper:
             v, a = real[0].clone(), real[1]
             raw_v, raw_a = comfy.utils.unpack_latents(p_lat, shapes)[:2]
             raw_v = raw_v.clone()
-            raw_v[:, :, 0:1] = key_lat.to(raw_v.dtype)
+            raw_v[:, :, :n] = key_lat.to(raw_v.dtype)
             key = comfy.utils.unpack_latents(model.process_latent_in(comfy.utils.pack_latents([raw_v, raw_a])[0]), shapes)[0]
         finally:
             model.latent_shapes = saved
-        return {"real": v[:, :, 0:1].clone(), "key": key[:, :, 0:1].clone(), "used": 0}
+        return {"real": v[:, :, :n].clone(), "key": key[:, :, :n].clone(), "used": 0}
 
     def sample_window_sync(self, executor, guider, tile_conds, tile_shapes, boxes, weights, p_noise, p_lat, p_mask,
                            shapes, sampler, sigmas, disable_pbar, seed):
@@ -1163,7 +1255,8 @@ class WindowsWrapper:
 
         done_t = done_a = 0
         good_t = good_a = 0  # end of what later windows may build on (done minus a skipped tail)
-        key_lat = None       # keystone: window 1's first latent frame
+        key_lat = None       # keystone: window 1's first latent frame (strong: all of window 1)
+        look_ref = None      # look lock: the look of the shot's first window
         prev_tiles = {}  # (yi, xi) -> (t0, raw tile output of the previous window), for tile_carry="own_tile"
         steps = sigmas.shape[-1] - 1
         try:
@@ -1237,15 +1330,19 @@ class WindowsWrapper:
                             masks[1].expand(ashape)[..., a0:a1] if masks is not None else None, *prefix,
                             guider.model_patcher.load_device, self.audio_fade_ticks)
                     if self.keystone and prefix is not None and key_lat is not None and not split_space:
-                        self.key_state = self.keystone_state(guider, p_lat, shapes, key_lat)
+                        key = self.keystone_frames(key_lat, carry_t)
+                        self.key_state = self.keystone_state(guider, p_lat, shapes, key)
                     try:
                         res = executor(p_noise, p_lat, sampler, sigmas, p_mask, None, disable_pbar, seed, latent_shapes=shapes)
                     finally:
                         used = (self.key_state or {}).get("used", 0)
                         self.key_state = None
                     if self.keystone and prefix is not None and key_lat is not None and not split_space:
-                        logging.info("MiniMax H3 Long Generation: keystone (window 1's first frame) shown to window {} from "
-                                     "step {} ({} model call(s)).".format(wi + 1, self.keystone_step, used))
+                        logging.info("MiniMax H3 Long Generation: keystone ({}) shown to window {} from "
+                                     "step {} ({} model call(s)).".format(
+                                         "window 1's first frame" if key.shape[2] == 1 else
+                                         "the first {} frames of window 1, strong".format(frames_for_tokens(key.shape[2])),
+                                         wi + 1, self.keystone_step, used))
                     rv, ra = comfy.utils.unpack_latents(res, shapes)[:2]
                     rv = rv.float().cpu()
                     w = tile_weight(ys, xs, yi, xi).view(1, 1, 1, y1 - y0, x1 - x0)
@@ -1294,6 +1391,16 @@ class WindowsWrapper:
                 # the overlap that is crossfaded: up to the end of what may be built on; a skipped tail after it is
                 # simply replaced by this window's frames
                 ov_t = 0 if cut else max(0, min(good_t, t0 + tn) - t0)
+                if self.look_lock:
+                    if t0 == 0 or cut:
+                        look_ref = h3_look.reference(win_v, t0)
+                    else:
+                        if self.user_frames(base_conds, masks[0].expand(vshape) if masks is not None else None,
+                                            t0 + ov_t, t0 + tn):
+                            note = "left alone: it holds a guide picture or clip of yours"
+                        else:
+                            win_v, note = h3_look.lock(win_v, t0, ov_t, look_ref, prefix_mode)
+                        logging.info("MiniMax H3 Long Generation: look lock, window {}: {}.".format(wi + 1, note))
                 if ov_t > 0 and self.color_match:
                     dc = dc_offset([(win_v[:, :, :ov_t], out_v[:, :, t0:t0 + ov_t])])
                     if dc is not None:
@@ -1309,7 +1416,7 @@ class WindowsWrapper:
                 out_a[..., a0 + ov_a:a1] = win_a[..., ov_a:]
                 done_t, done_a = max(done_t, t0 + tn), max(done_a, a1)
                 if self.keystone and (t0 == 0 and key_lat is None or cut):
-                    key_lat = out_v[:, :, t0:t0 + 1].clone()   # each shot's own first frame
+                    key_lat = out_v[:, :, t0:t0 + (tn if self.keystone_strong else 1)].clone()   # each shot's own
                     if self.carry_mode != "prefix" or split_space:
                         logging.warning("MiniMax H3 Long Generation: keystone works with carry_mode = prefix (and no "
                                         "tiles); it is not used.")
@@ -1331,8 +1438,8 @@ class WindowsWrapper:
 
 class KeystoneWrapper:
     """APPLY_MODEL wrapper for the Long Generation keystone: while a window samples (holder.key_state set), from
-    holder.keystone_step on the model sees the keystone in place of the window's first frame. That frame is frozen
-    (noise mask 0), so the sampler keeps the real one and the result is unchanged there; only what the model looks at
+    holder.keystone_step on the model sees the keystone in place of the window's first frame (strong: of most
+    carried frames). Those are frozen (noise mask 0), so the sampler keeps the real ones and the result is unchanged there; only what the model looks at
     changes, pulling the window's look back to window 1's first frame."""
 
     def __init__(self, holder):
@@ -1349,7 +1456,7 @@ class KeystoneWrapper:
                 v = parts[0].clone()
                 # frozen rows hold aug * clean + (1 - aug) * noise: swap the clean part, keep the noise part
                 aug = getattr(mm, "VISUAL_COND_TIMESTEP", 1.0)
-                v[:, :, 0:1] += (aug * (st["key"] - st["real"])).to(device=v.device, dtype=v.dtype)
+                v[:, :, :st["key"].shape[2]] += (aug * (st["key"] - st["real"])).to(device=v.device, dtype=v.dtype)
                 x = comfy.utils.pack_latents([v] + list(parts[1:]))[0]
                 st["used"] = st.get("used", 0) + 1
         return executor(x, t, c_concat, c_crossattn, control, transformer_options, **kwargs)
