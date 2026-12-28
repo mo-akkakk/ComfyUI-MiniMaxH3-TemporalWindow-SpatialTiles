@@ -1,6 +1,7 @@
 // Minimax H3 V2V and Long Generation nodes (mo-akkakk): show only the settings that belong to the chosen option.
 //   tile_mode:  tile_size  -> tile_width / tile_height       tile_count -> tiles_across / tiles_down
 //   carry_mode: carry_frames -> overlap_frames               prefix     -> (nothing extra)
+//   window_mode: Auto -> max_window_frames                  Manual     -> window_frames and the final window's settings
 //   position (Extend Video): custom -> frame_idx             start / end -> (nothing extra)
 // Widgets are only hidden, never removed or reordered, so saved workflows keep their values.
 import { app } from "../../scripts/app.js";
@@ -13,6 +14,10 @@ const CARRY_MODE = {
     carry_frames: ["overlap_frames"],
     prefix: [],
 };
+const WINDOW_MODE = {
+    Auto: ["max_window_frames"],
+    Manual: ["window_frames", "short_final_window", "min_final_window_frames"],
+};
 const POSITION = {
     custom: ["frame_idx"],
 };
@@ -21,6 +26,7 @@ const RULES = {
     MiniMaxH3TemporalWindow: { tile_mode: TILE_MODE },
     MiniMaxH3V2V: { tile_mode: TILE_MODE, carry_mode: CARRY_MODE },
     MiniMaxH3LongGeneration: { carry_mode: CARRY_MODE },
+    MiniMaxH3LongGenerationV2: { window_mode: WINDOW_MODE, carry_mode: CARRY_MODE },
     MiniMaxH3ExtendVideo: { position: POSITION },
 };
 

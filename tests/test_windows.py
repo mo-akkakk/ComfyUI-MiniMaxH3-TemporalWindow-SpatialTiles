@@ -1492,6 +1492,157 @@ def test_auto_windows(model):
           "{}".format(told), bool(ok))
 
 
+def longgen_v2(model, clip=None, **kw):
+    args = {i.id: i.default for i in pack.MiniMaxH3LongGenerationV2.define_schema().inputs if i.id not in ("model", "clip", "vae")}
+    args.update(kw)
+    return pack.MiniMaxH3LongGenerationV2.execute(model, clip=clip, **args).result
+
+
+def wrapper_of(m):
+    return [w for w in m.wrappers[comfy.patcher_extension.WrappersMP.OUTER_SAMPLE].values()][0][0]
+
+
+def test_late_join():
+    ok = [hw.snap_late(s) for s in (3.0, 11.5, 2.99, 3.1, 2.9)] == [73, 277, 72, 74, 70]
+    # every line time: the window before the line is not told it, exactly one window is told it for new frames
+    T, carry = hw.tokens_for_frames(328), 22
+    shorter = 0
+    for hundredths in range(100, 1250):
+        s = hundredths / 100
+        entries = [(0.0, None, "he walks"), (s, None, "he says: <d>[English] Hello.</d>")]
+        plans = {}
+        for late in (False, True):
+            f = hw.snap_late(s) if late else int(round(s * 24))
+            w = hw.plan_auto_windows(T, [f], 328, carry)
+            plans[late] = w
+            ends = [0] + [hw.frames_for_tokens(a + b) for a, b in w]
+            told = [k for k, (a, b) in enumerate(w) if any("Hello" in x and "goes on" not in x for x in hw.window_timeline(
+                entries, hw.frames_for_tokens(a) / 24, ends[k + 1] / 24, ends[k] / 24, 16 / 24, None, 0.0, True))]
+            ok &= len(told) == 1
+        end = lambda w: hw.frames_for_tokens(w[0][1])
+        moved = plans[True] != plans[False]
+        shorter += moved
+        ok &= not moved or (end(plans[True]) == end(plans[False]) + 17 and 0 < end(plans[True]) - s * 24 <= 1.0 + 1e-6)
+    ok &= shorter > 0
+    check("late_join: a line one frame before a possible join starts there ({} of 1150 line times move), and every line is "
+          "still told to exactly one window".format(shorter), bool(ok))
+
+
+def test_auto_times():
+    A, B, C = "he walks down the alley", "he says: <d>[English] One two three four five six seven eight nine ten.</d>", "he kneels"
+    ok = hw.untimed_lines("Timeline:\n# note\n" + A + "\n\n" + B) == [A, B]
+    ok &= all(hw.untimed_lines(t) is None for t in ("", "0s: a\nb", "a\n[2s-3s] b", "a\n3s: b"))
+    ok &= hw.untimed_prompt("Dark alley.\n\nTimeline:\n" + A + "\n" + C) == ("Dark alley.", [A, C])
+    ok &= all(hw.untimed_prompt(t) is None for t in ("Dark alley.\n" + A, "Dark.\nTimeline:\n[0s-2s] a\nb",
+                                                     "Dark.\nTimeline:\n5s: a", "Dark.\nTimeline:\n"))
+    ok &= [hw.spoken_words(t) for t in (A, B, "\u201cI don't know\u201d", "<d>[Chinese] \u4f60\u597d\u5417\u5440</d>")] == [0, 10, 3, 2]
+    check("automatic timing: only lines without any time, in prompt_schedule or under Timeline:, are timed", bool(ok))
+    for start, end in ((0, 328), (0, 107), (90, 481), (90, 340)):
+        for lines in ([A], [A, C], [A, B, C], [B, B], [A, B, C, A, C]):
+            e = hw.auto_times(lines, start, end)
+            f = [round(x[0] * 24) for x in e]
+            ok &= f[0] == start and round(e[-1][1] * 24) == end and [x[2] for x in e] == lines
+            ok &= all(b - a >= 17 and b % 17 == 5 for a, b in zip(f, f[1:])) and end - f[-1] >= 17
+            ok &= all(abs(x[1] - y[0]) < 1e-9 for x, y in zip(e, e[1:]))
+    e = hw.auto_times([A, B, C], 0, 328)
+    ok &= 4.6 <= e[1][1] - e[1][0] <= 5.4 and abs((e[0][1] - e[0][0]) - (e[2][1] - e[2][0])) <= 0.75
+    ok &= round(hw.auto_times([A, C], 0, 243, joins=[107, 192])[1][0] * 24) == 107      # 121.5: the join 107 is near
+    crowded = hw.auto_times([A] * 9, 0, 56)
+    ok &= len(crowded) == 9 and all(x[0] <= y[0] for x, y in zip(crowded, crowded[1:]))
+    check("automatic timing: lines fill the video in order, start on the 17k+5 grid, speech gets the time its words "
+          "need: {}".format([(round(a, 2), round(b, 2)) for a, b, _ in e]), bool(ok))
+
+
+def test_auto_times_sampling(model):
+    W, H = 384, 256
+    acts = ["he walks in", "he sits down", "he waves"]
+
+    def go(prompt, N, m, c, log):
+        pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), prompt, W, H, N).result[:2]
+        text, n0 = pos[0][1][hw.TEXT_SOURCE]["text"], len(log)
+        out, pieces = sample_pieces(m, pos, lat, comfy.samplers.calculate_sigmas(m.get_model_object("model_sampling"), "simple", 1))
+        return [e[0] for e in log[n0:]], bool(torch.isfinite(out[0]).all()) and pos[0][1][hw.TEXT_SOURCE]["text"] == text
+    box, runs = "A street.\n\nTimeline:\n" + "\n".join(acts), {}
+    for name, prompt, sched in (("box", box, ""), ("schedule", "A street.", "\n".join(acts)), ("both", box, "\n".join(acts))):
+        log = []
+        m, c = longgen_v2(model, GenClip(log), prompt_schedule=sched, carry_prefix_frames=22)
+        runs[name], good = go(prompt, 243, m, c, log)
+        again, good2 = go(prompt, 192, m, c, log)          # the same node, another length: timed anew
+        ok = good and good2 and len(again) == len(runs[name]) == 3 and again != runs[name]
+        ok &= all(acts[k] in runs[name][k] and t.startswith("A street.\n\nTimeline:\n[") for k, t in enumerate(runs[name]))
+        ok &= all(len([x for x in t.splitlines() if x.startswith("[")]) == len(t.split("Timeline:\n")[1].split("\n\n")[0].splitlines()) for t in runs[name])
+        if not ok:
+            break
+    ok = ok and runs["box"] == runs["schedule"] == runs["both"]
+    check("automatic timing through Long Generation: the same windows and prompts from both boxes, one window per line, "
+          "timed anew for another length", bool(ok))
+    log = []
+    m = longgen(model, prompt_schedule="\n".join(acts), clip=GenClip(log), window_frames=124)
+    ok = wrapper_of(m).auto_time is None and wrapper_of(m).schedule == [(0.0, None, "\n".join(acts))]
+    check("automatic timing: the OLD node still reads lines without times as one action", bool(ok))
+
+
+def test_long_generation_v2(model):
+    old, new = pack.MiniMaxH3LongGeneration.define_schema(), pack.MiniMaxH3LongGenerationV2.define_schema()
+    names = [i.id for i in new.inputs]
+    dflt = {i.id: getattr(i, "default", None) for i in new.inputs}
+    ok = names == ["model", "clip", "vae", "prompt_schedule", "window_mode", "max_window_frames", "window_frames",
+                   "short_final_window", "min_final_window_frames", "carry_mode", "carry_prefix_frames", "overlap_frames",
+                   "continuous_shot", "hard_cuts", "memory_frames", "voice_memory", "first_last_images", "keystone",
+                   "keystone_strength", "keystone_step", "skip_tail", "look_lock", "audio_fade_frames"]
+    ok &= dflt["window_mode"] == "Auto" and dflt["max_window_frames"] == 124
+    ok &= all(getattr(i, "default", None) == dflt[i.id] for i in old.inputs if i.id != "auto_windows")
+    ok &= (old.node_id, old.display_name) == ("MiniMaxH3LongGeneration", "Minimax H3 Long Generation OLD (mo-akkakk)")
+    ok &= (new.node_id, new.display_name) == ("MiniMaxH3LongGenerationV2", "Minimax H3 Long Generation (mo-akkakk)")
+    check("Long Generation: the new node's settings in their order, same defaults as the OLD one", bool(ok))
+
+    other = dict(prompt_schedule="0s: a", carry_mode="carry_frames", carry_prefix_frames=22, overlap_frames=56,
+                 continuous_shot=False, hard_cuts=True, memory_frames=2, voice_memory=True, first_last_images="all_windows",
+                 keystone=True, keystone_strength="strong", keystone_step=3, skip_tail=True, look_lock=True, audio_fade_frames=7)
+    same = lambda a, b, but=(): all(a[k] == b[k] for k in a if k not in but)
+    man = vars(wrapper_of(longgen_v2(model, window_mode="Manual", max_window_frames=22, window_frames=90,
+                                     short_final_window=True, min_final_window_frames=39, **other)[0]))
+    ref = vars(wrapper_of(longgen(model, window_frames=90, short_final_window=True, min_final_window_frames=39, **other)))
+    ok = same(man, ref, ("late_join", "auto_time")) and man["late_join"] and not ref["late_join"]
+    auto = vars(wrapper_of(longgen_v2(model, window_mode="Auto", max_window_frames=90, window_frames=22,
+                                      short_final_window=True, min_final_window_frames=39, **other)[0]))
+    ref = vars(wrapper_of(longgen(model, window_frames=90, auto_windows=True, **other)))
+    ok &= same(auto, ref, ("late_join", "window_setting", "auto_time")) and auto["window_setting"] == "max_window_frames"
+    check("Long Generation: every setting of the new node does what it does on the OLD one; Auto ignores the Manual "
+          "settings and the other way round", bool(ok))
+    try:
+        longgen_v2(model, max_window_frames=39)
+        ok = False
+    except ValueError as e:
+        ok = "max_window_frames (39)" in str(e)
+    check("Long Generation Auto: a prefix as long as max_window_frames is refused, naming that setting", ok)
+
+    W, H, N = 384, 256, 192
+    sched = "0s: he walks in\n3s: he sits down\n5.5s: he waves"
+    runs = {}
+    for name in ("old", "auto", "manual", "none"):
+        log = []
+        kw = dict(prompt_schedule="" if name == "none" else sched, carry_prefix_frames=22)
+        if name == "old":
+            args = dict(short_final_window=False, min_final_window_frames=22, carry_mode="prefix", overlap_frames=39,
+                        continuous_shot=True, window_frames=124, auto_windows=True, clip=GenClip(log), **kw)
+            m, c = pack.MiniMaxH3LongGeneration.execute(model, **args).result
+        else:
+            m, c = longgen_v2(model, GenClip(log), window_mode="Manual" if name == "manual" else "Auto", **kw)
+        pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), "A street.", W, H, N).result[:2]
+        n0 = len(log)
+        out, pieces = sample_pieces(m, pos, lat, comfy.samplers.calculate_sigmas(m.get_model_object("model_sampling"), "simple", 2))
+        runs[name] = ([e[0] for e in log[n0:]], len(pieces), bool(torch.isfinite(out[0]).all()))
+    first = lambda name: [x for x in runs[name][0][0].splitlines() if x.startswith("[")]
+    second = lambda name: [x for x in runs[name][0][1].splitlines() if x.startswith("[")]
+    ok = all(r[2] and r[1] == len(r[0]) for r in runs.values())
+    ok &= len(first("auto")) == 1 and first("auto")[0].startswith("[0s-3s]") and first("old")[0].startswith("[0s-2.3s]")
+    ok &= second("auto")[-1].startswith("[0.9s-") and "sits down" in second("auto")[-1]
+    ok &= runs["manual"][1] == runs["none"][1] == 2     # both 124-frame windows; Auto without a timeline too
+    check("Long Generation: a line at 3 s starts its window at 3.04 s in the new node, at 2.33 s in the OLD one; Auto "
+          "without a timeline uses windows of max_window_frames: {} {}".format(first("old"), first("auto")), bool(ok))
+
+
 def test_hard_cuts_first_last(model):
     """hard_cuts with Image to Video: the pictures are its first / last image, not references that a shot can be given
     or not, so no sentence or line that names one is left out."""
@@ -2144,6 +2295,8 @@ if __name__ == "__main__":
     test_silent_lines()
     test_no_lost_lines()
     test_split_line()
+    test_late_join()
+    test_auto_times()
     test_place_lines()
     test_look_lock()
     test_timeline_read()
@@ -2178,6 +2331,8 @@ if __name__ == "__main__":
         test_hard_cuts_refs(model)
         test_hard_cuts_first_last(model)
         test_auto_windows(model)
+        test_long_generation_v2(model)
+        test_auto_times_sampling(model)
         test_memory(model)
         test_extend_multi(model)
         test_look_lock_sampling(model)

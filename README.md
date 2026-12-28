@@ -19,9 +19,16 @@ Long and high-resolution video-to-video for the **open-weights MiniMax H3** in n
 
 Both work in stage 1 (full denoise) and stage 2 (low-denoise refine).
 
-The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Extend Video** (extend an existing clip after it, before it or both, the clip kept as it is, see [Extend Video node](#extend-video-node)), **Minimax H3 Video Regenerate/Extend** (cut videos on a timeline and regenerate only the parts you choose, see [Video Regenerate/Extend node](#video-regenerateextend-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
+The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Long Generation OLD** (the Long Generation node up to 1.15.2, kept for saved workflows), **Minimax H3 Extend Video** (extend an existing clip after it, before it or both, the clip kept as it is, see [Extend Video node](#extend-video-node)), **Minimax H3 Video Regenerate/Extend** (cut videos on a timeline and regenerate only the parts you choose, see [Video Regenerate/Extend node](#video-regenerateextend-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
 
 ## What's new
+
+**1.16.0**
+- **New Long Generation node**, with its settings in a clearer order. `window_mode` replaces the `auto_windows` switch: **Auto** (the default) makes one window per timeline line and shows only `max_window_frames`; **Manual** makes windows of a fixed length and shows `window_frames`, `short_final_window` and `min_final_window_frames`.
+- New node: **automatic timing**. Write one action per line without times, under `Timeline:` in the prompt box or in `prompt_schedule`, and the node divides the video's length between them. See [Automatic timing](#automatic-timing).
+- **Saved workflows keep working:** the node you had is now called **Minimax H3 Long Generation OLD** and makes the same windows as before. To move to the new node, add it and enter your settings again.
+- New node, Auto: a line that starts just one frame before a possible window end (such as `3s`, frame 72, with a possible end at frame 73) now starts its window there, 0.04 s late. Before, and still in the OLD node, that window started 17 frames earlier, up to 0.67 s before the line.
+- Example workflows: the two De-Smear workflows use the new Long Generation node.
 
 **1.15.2**
 - Long Generation, fixed windows: a long action without speech is told to every window it runs through again, as before 1.8.0. Since then only the window where it started was told, so the next window had nothing to go on with and H3 could jump back to the opening view at the window join. In two test renders the jumps this caused were gone. Spoken lines are still told to one window only.
@@ -38,6 +45,9 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 - `auto_windows`: a line too long for one window was cut in two, and the second window was told nothing at all, so H3 filled it with something of its own (extra speech, other people, another shot). It is now told that the same shot goes on, without speech. For a spoken line, the console also says which `window_frames` keeps it whole.
 - Long Generation: new **`keystone_strength`** for `keystone`. `normal` (default) is the keystone as it was; `strong` shows each later window the opening of window 1 in place of all its carried frames except the last 8.
 
+<details>
+<summary><b>Read more: older versions</b></summary>
+
 **1.14.0**
 - Long Generation: new **`memory_frames`** — later windows are given stills from earlier in the video as reference pictures, so they remember people, clothes and places that are no longer in the carried frames. Connect the video VAE to the node's new `vae` input so the text encoder sees the stills too. Off by default. See [Memory](#memory).
 - Long Generation: new **`voice_memory`** — someone who speaks again in a later window is given their own earlier voice as reference audio. No audio VAE needed. Off by default.
@@ -47,9 +57,6 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 - Timeline: an action that starts right where a window ends is no longer lost. Neither window was told it (with the default settings, an action at `8.7s`); now the next window gets it.
 - New example workflow: `Minimax-H3 R2V + Video Extend.json` (see [Example workflows](#example-workflows)).
 - `hard_cuts` with **Image to Video**: lines and scene sentences that name `<Picture 1>` or `<Picture 2>` (the first / last image) are no longer left out of the prompts, which could leave a shot with no line at all.
-
-<details>
-<summary><b>Read more: older versions</b></summary>
 
 **1.13.0**
 - Long Generation: new **`auto_windows`** option — windows follow the timeline: each line gets a window of its own, as long as that line, so a short action gets a short window and every action or sentence is made whole inside one window instead of being cut at a window join. `window_frames` becomes the longest window: a longer line is split into windows of that length plus a shorter one for the rest. Windows still carry on from each other as usual. Works with `prompt_schedule` and with a timeline in the prompt box, and inside each shot with `hard_cuts`. See [Auto windows](#auto-windows).
@@ -196,7 +203,7 @@ In the `example_workflows` folder (also listed in ComfyUI under **Workflow → B
 | `MiniMax_H3_Inpainting_1STG.json` | Stage 1 inpainting: only a masked area of the video is regenerated. |
 | `MiniMax_H3_Inpainting_cropping_1STG.json` | Stage 1 inpainting on a crop: the masked area is cropped out and generated on its own, then placed back into the video. |
 | `Minimax-H3_latent_upscaler.json` | Stage 2: latent upscale of the stage-1 result, then a refine pass through the V2V node. |
-| `Minimax-H3 R2V + De-Smear.json` | Reference to Video with Long Generation (`auto_windows` and `memory_frames` on). Two optional clean-up passes for smeared motion are included, bypassed: **De-Smear Final Result** and **De-Rope** (try De-Smear first). Multi Guide is bypassed too: enable what you want to use. The prompt enhancer is on: it rewrites your prompt before the video is made and needs `qwen3vl_8b_int8_convrot.safetensors`. |
+| `Minimax-H3 R2V + De-Smear.json` | Reference to Video with the new Long Generation node (`window_mode` on Auto) and a prompt with [automatic timing](#automatic-timing). Two optional clean-up passes for smeared motion are included, bypassed: **De-Smear Final Result** and **De-Rope** (try De-Smear first). Multi Guide is bypassed too: enable what you want to use. The prompt enhancer is bypassed as well: when on, it rewrites your prompt before the video is made and needs `qwen3vl_8b_int8_convrot.safetensors`. |
 | `Minimax-H3 Video Regenerate_Extend + De-Smear.json` | Regenerates parts of a video or makes it longer with the [Video Regenerate/Extend node](#video-regenerateextend-node), with a reference picture. Long Generation, the prompt enhancer, Multi Guide and the De-Smear and De-Rope passes are included but bypassed. |
 
 They use a few other node packs; ComfyUI Manager's **Install Missing Custom Nodes** finds them: KJNodes, Video Helper Suite, rgthree, Easy Use, RES4LYF, Nuke Nodes, MTB (comfy-mtb), MaskVidExperiments, ComfyUI-Open-H3-Regenerate, Comfyui_DualVideoCompare, Comfyui-MMH3-UltimateUpscale, ReservedVRAM and fearnworks nodes. The two De-Smear workflows also use ComfyMath, [Minimax-H3-Temporal-Latent-Upscaler](https://github.com/HyRo34/Minimax-H3-Temporal-Latent-Upscaler) (De-Smear) and [ComfyUI-MAINodes](https://github.com/matlowai/ComfyUI-MAINodes) (De-Rope); if the Manager does not find the last two, install them from these links. The De-Smear model comes from [BobMcoy/MinimaxH3_Temporal_Upscaler4x](https://huggingface.co/BobMcoy/MinimaxH3_Temporal_Upscaler4x/tree/main) and goes in `ComfyUI/models/h3_temporal_models`. The latent upscaler model comes from [LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler) (a note in the workflow links it).
@@ -446,22 +453,41 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 - If both are filled in, `prompt_schedule` wins and the timed lines in the prompt box are ignored.
 - **Cover the whole length.** End the last line at the end of the video (or set the length to where your timeline ends): a stretch with no line has no instruction, and with dialogue in the shot the model tends to fill it with mumbled speech.
 
+#### Automatic timing
+
+You can leave the times out. Write one action per line, under a `Timeline:` heading at the end of the prompt box, or in `prompt_schedule`:
+```
+A dark alley at night, cinematic, handheld camera.
+
+Timeline:
+he walks down the alley
+the giant foot slams down
+the titan slowly kneels
+```
+- **The video's length is divided between the lines.** A line with speech in `<d>` tags or quotes gets the time its words need (about 2.5 words a second, plus a second); the other lines share the rest equally. The console shows the times it chose, and says so when the video is too short for the lines.
+- **Each line starts where a window can end**, so with `window_mode` on Auto every line gets its own window. After kept footage (Video Regenerate/Extend, Extend Video) only the part to make is divided.
+- **It is all or nothing:** as soon as one line has a time, the timeline is read as before and nothing is timed for you.
+- **In the prompt box, everything below `Timeline:` counts as an action**, one per line, so put the scene above it.
+- It is an estimate: a quick action may get more time than it needs. Write the times yourself when they matter.
+- Not in the OLD node, which reads lines without times in `prompt_schedule` as one long action.
+
 **Rules of thumb:**
 - **The scene says *where* everything is; the timeline says *when* things happen.** Put every place and object the story needs into the scene (the bakery, the door…). If an action needs something that is not in the shot yet, H3 tends to cut to it.
 - **Describe the character the same way throughout** — the scene does that for you, so keep identity details out of the timeline.
-- **Dialogue:** one short sentence per line, with a line after it for what he does while silent (`9s: he keeps walking silently`). A spoken line is given to one window only — the one that starts it — so keep each sentence shorter than a window's new frames (window_frames minus the prefix: 85 frames = 3.5 s with the defaults), or use longer windows.
+- **Dialogue:** one short sentence per line, with a line after it for what he does while silent (`9s: he keeps walking silently`). A spoken line is given to one window only — the one that starts it — so keep each sentence shorter than a window's new frames (the window length minus the prefix: 85 frames = 3.5 s with the defaults), or use longer windows.
 - **One small action per line**, each continuing from the previous one. Give each action a few seconds. H3 sees the next action coming and may start it a little early — if it does, space the times further apart.
 - **Reference to Video works too:** put the tags in the scene (`<Picture 1> is the man, <Picture 2> is the bakery`), and use them in the timeline if you like. Pictures and reference audio are shown to every window. For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
 
 #### Auto windows
 
-With **`auto_windows`** on, the windows follow your timeline instead of a fixed length: each line gets a window of its own, as long as that line (plus the frames carried in). A short action gets a short window, and every action or sentence is made whole inside one window instead of being cut at a window join.
-- **`window_frames` is the longest window.** A line longer than that is split into windows of that length plus a shorter one for the rest. Only the first of them is told the line; the others are told that the same shot goes on and nobody speaks. A window is also told the silent action in its carried frames, so it knows what is already in the shot. For a spoken line it is better not to split it: the console says which `window_frames` keeps it whole (if your VRAM allows it).
+With **`window_mode`** on **Auto** (the default; `auto_windows` in the OLD node), the windows follow your timeline instead of a fixed length: each line gets a window of its own, as long as that line (plus the frames carried in). A short action gets a short window, and every action or sentence is made whole inside one window instead of being cut at a window join.
+- **`max_window_frames` is the longest window** (`window_frames` in the OLD node). A line longer than that is split into windows of that length plus a shorter one for the rest. Only the first of them is told the line; the others are told that the same shot goes on and nobody speaks. A window is also told the silent action in its carried frames, so it knows what is already in the shot. For a spoken line it is better not to split it: the console says which `max_window_frames` keeps it whole (if your VRAM allows it).
 - **Windows still carry on from each other** (prefix or carry_frames, skip_tail, keystone), exactly as with fixed windows.
-- **Each window ends just before the next line starts**, on H3's grid (window lengths are 17k+5 frames), so a window may end up to 16 frames before its line ends. The next line then starts right there, so no frames are left without a line.
+- **Each window ends just before the next line starts**, on H3's grid (window lengths are 17k+5 frames), so a window may end up to 16 frames before its line ends. The next line then starts right there, so no frames are left without a line. When the grid falls just one frame after the next line's time, the window ends there instead (not in the OLD node).
 - **A line under about 17 frames joins the next one** — a window that short would only add a join.
 - More lines means more windows and more joins, where drift can creep in: give each line a real action rather than splitting one action into many lines.
 - Works with `prompt_schedule` and with a timeline in the prompt box; with `hard_cuts`, inside each shot. The console lists the windows.
+- **With no timeline at all**, Auto makes windows of `max_window_frames`, like Manual.
 
 #### Several shots (hard_cuts)
 
@@ -513,27 +539,30 @@ Every window continues from frames the model made itself, so a small shift in co
 
 ### Settings
 
+The **Long Generation OLD** node has the same settings in its old order, with an `auto_windows` switch in place of `window_mode`.
+
 | Setting | What it does |
 |---|---|
+| `vae` (input) | The video VAE, only for `memory_frames`: lets the text encoder see the stills. |
 | `prompt_schedule` | Optional. The timeline, one action per line: `5s: text` or `[5s-10s] text`. Empty = the `[start-end]` lines in the conditioning prompt are used as the timeline (see [Timeline in the prompt box](#timeline-in-the-prompt-box-no-prompt_schedule)); with none, every window uses the prompt as it is. |
-| `continuous_shot` | On (default): adds "One continuous shot, no cuts." to every window's prompt, so H3 continues the carried frames instead of cutting when the action changes. Turn off if you want cuts. |
-| `window_frames` | Frames per window (17k+5), including the carried frames. 124 = 5.2 s. |
-| `short_final_window` / `min_final_window_frames` | As in the V2V node. |
+| `window_mode` | **Auto** (default): windows follow the timeline, one window per line, as long as that line. **Manual**: every window has the same length. Only the chosen mode's settings are shown. See [Auto windows](#auto-windows). |
+| `max_window_frames` | Auto only. The longest window (17k+5), including the carried frames; a longer line is split. 124 = 5.2 s. |
+| `window_frames` | Manual only. Frames per window (17k+5), including the carried frames. 124 = 5.2 s. |
+| `short_final_window` / `min_final_window_frames` | Manual only. As in the V2V node. |
 | `carry_mode` | **`prefix`** (default): the previous window's last `carry_prefix_frames` start the next window as frozen frames (video and audio): kept exactly, not generated again, so the hand-off is exact and no extra tokens are added. **`carry_frames`**: the 1.5.0 method: windows share `overlap_frames`, the next window regenerates them guided by the previous window's last `carry_prefix_frames`, and the two versions are crossfaded. Either way every window continues from the previous one (there is no off switch: without it windows would be unrelated clips). |
-| `carry_prefix_frames` | `prefix`: how many frozen frames start each window after the first (5, 22, 39…); must be less than `window_frames`. Without a reference video these frames are all the next window has to continue the motion from, so 39 (the default) is recommended. `carry_frames`: how many of the overlap frames guide the next window (at or above `overlap_frames` = the whole overlap). |
+| `carry_prefix_frames` | `prefix`: how many frozen frames start each window after the first (5, 22, 39…); must be less than the window length. Without a reference video these frames are all the next window has to continue the motion from, so 39 (the default) is recommended. `carry_frames`: how many of the overlap frames guide the next window (at or above `overlap_frames` = the whole overlap). |
 | `overlap_frames` | Only shown with `carry_mode` = `carry_frames`: frames each window shares with the previous one (5, 22, 39…), regenerated and crossfaded. 39 recommended. |
-| `first_last_images` | For Image to Video. `own_window` (default): the first image is in the first window's prompt only, the last image in the last window's only — matching where they are used as frames. `all_windows`: every window's prompt shows both (can hold a look, but later windows may drift back toward the first frame). |
-| `skip_tail` | Off by default. Drops the last 17 frames of each window (not the last window) before the next one carries on: H3's final frames are slightly softer and its motion winds down there. The next window starts 17 frames earlier, carries the frames before them and makes those 17 again in its strong middle. About 10% more time on long videos. |
-| `keystone` | Off by default; `carry_mode` = prefix. Against the slow drift of colour, light and sharpness over many windows: every later window is shown window 1's first frame (the only frame made before any drift) in place of its own first frame. The window's real frames are kept in the result; only what the model looks at changes. |
-| `keystone_step` | From which sampling step (0 = first) the keystone is shown. The steps before let each window set its own pose. `1` for 4–8 step LoRAs, about a quarter of the steps otherwise. |
-| `audio_fade_frames` | `0` = off; `carry_mode` = prefix. The last frames of the carried audio are partly regenerated, more toward the join, so the sound hands over smoothly. `7` (about 0.3 s) if you hear a pop or jump at window joins. |
+| `continuous_shot` | On (default): adds "One continuous shot, no cuts." to every window's prompt, so H3 continues the carried frames instead of cutting when the action changes. Turn off if you want cuts. |
 | `hard_cuts` | Off by default. For a video of several shots: timeline lines starting with `cut:`, `[Shot N]` or `hard cut` start a new shot, with a new window at the cut and nothing carried across it, and each shot gets only the reference pictures its lines name (plus those named only in the scene). See [Several shots](#several-shots-hard_cuts). |
-| `auto_windows` | Off by default. Windows follow the timeline: one window per line, as long as that line, with `window_frames` as the longest window (a longer line is split). See [Auto windows](#auto-windows). |
 | `memory_frames` | `0` = off. How many stills from earlier in the video each later window is given as reference pictures. See [Memory](#memory). |
 | `voice_memory` | Off by default. Someone who speaks again in a later window is given their own earlier voice as reference audio. See [Memory](#memory). |
-| `vae` (input) | The video VAE, only for `memory_frames`: lets the text encoder see the stills. |
-| `look_lock` | Off by default. Pulls each later window's colour and brightness back to the first window of its shot, against slow drift. Best for one long shot. See [Look lock](#look-lock). |
+| `first_last_images` | For Image to Video. `own_window` (default): the first image is in the first window's prompt only, the last image in the last window's only — matching where they are used as frames. `all_windows`: every window's prompt shows both (can hold a look, but later windows may drift back toward the first frame). |
+| `keystone` | Off by default; `carry_mode` = prefix. Against the slow drift of colour, light and sharpness over many windows: every later window is shown window 1's first frame (the only frame made before any drift) in place of its own first frame. The window's real frames are kept in the result; only what the model looks at changes. |
 | `keystone_strength` | Only with `keystone` on. `normal` (default): one frame of window 1 is shown. `strong`: the opening of window 1 is shown in place of all carried frames except the last 8, which keep the motion going. It holds the look and sharpness more firmly, but movement, pose or lips can jump at a window join. Use it with `carry_prefix_frames` of 22 or more; with 5 it is the same as `normal` in most windows. |
+| `keystone_step` | From which sampling step (0 = first) the keystone is shown. The steps before let each window set its own pose. `1` for 4–8 step LoRAs, about a quarter of the steps otherwise. |
+| `skip_tail` | Off by default. Drops the last 17 frames of each window (not the last window) before the next one carries on: H3's final frames are slightly softer and its motion winds down there. The next window starts 17 frames earlier, carries the frames before them and makes those 17 again in its strong middle. About 10% more time on long videos. |
+| `look_lock` | Off by default. Pulls each later window's colour and brightness back to the first window of its shot, against slow drift. Best for one long shot. See [Look lock](#look-lock). |
+| `audio_fade_frames` | `0` = off; `carry_mode` = prefix. The last frames of the carried audio are partly regenerated, more toward the join, so the sound hands over smoothly. `7` (about 0.3 s) if you hear a pop or jump at window joins. |
 
 There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 

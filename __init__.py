@@ -108,12 +108,41 @@ class MiniMaxH3TemporalWindow(io.ComfyNode):
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip) if clip is not None else None)
 
 
+def long_generation(model, clip, prompt_schedule, continuous_shot, window_frames, min_final_window_frames, carry_mode,
+                    carry_prefix_frames, overlap_frames, first_last_images, skip_tail, keystone, keystone_step,
+                    audio_fade_frames, hard_cuts, auto_windows, memory_frames, voice_memory, vae, look_lock,
+                    keystone_strength, late_join=False, window_setting="window_frames",
+                    auto_time=False):
+    """Both Long Generation nodes. window_setting: what the node calls window_frames."""
+    if carry_mode == "prefix":
+        if carry_prefix_frames >= window_frames:
+            raise ValueError("Minimax H3 Long Generation: carry_prefix_frames ({}) must be less than {} ({}), "
+                             "so each window has new frames to make.".format(carry_prefix_frames, window_setting, window_frames))
+        overlap, carry, mode = carry_prefix_frames, 0, "prefix"
+    else:
+        overlap, mode = overlap_frames, "guide"
+        carry = carry_prefix_frames if carry_prefix_frames < overlap_frames else 0
+    wrapper = WindowsWrapper(window_frames, overlap, True, 0, 0, 0, False, min_final_window_frames,
+                             schedule=parse_schedule(prompt_schedule), image_policy=first_last_images,
+                             continuous=continuous_shot, carry_frames=carry, carry_mode=mode, skip_tail=skip_tail,
+                             keystone=keystone, keystone_step=keystone_step,
+                             audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0,
+                             hard_cuts=hard_cuts, auto_windows=auto_windows, memory_frames=memory_frames,
+                             voice_memory=voice_memory, memory_vae=vae, look_lock=look_lock,
+                             keystone_strength=keystone_strength, late_join=late_join, window_setting=window_setting,
+                             auto_time=prompt_schedule if auto_time else None)
+    return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
+
+
 class MiniMaxH3LongGeneration(io.ComfyNode):
+    """The Long Generation node up to 1.15.2, kept as it was for saved workflows. The current one is
+    MiniMaxH3LongGenerationV2."""
+
     @classmethod
     def define_schema(cls):
         return io.Schema(
             node_id="MiniMaxH3LongGeneration",
-            display_name="Minimax H3 Long Generation (mo-akkakk)",
+            display_name="Minimax H3 Long Generation OLD (mo-akkakk)",
             category="model/patch/minimax",
             search_aliases=["h3 long generation", "h3 prompt schedule", "h3 long t2v", "h3 long i2v", "minimax long video", "mo-akkakk"],
             description="For text-to-video, image-to-video and first/last-frame generation (no reference video). Put after the model, "
@@ -235,24 +264,58 @@ class MiniMaxH3LongGeneration(io.ComfyNode):
                 keystone=False, keystone_step=1, audio_fade_frames=0, hard_cuts=False, auto_windows=False,
                 memory_frames=0, voice_memory=False, clip=None, vae=None, look_lock=False,
                 keystone_strength="normal") -> io.NodeOutput:
-        if carry_mode == "prefix":
-            if carry_prefix_frames >= window_frames:
-                raise ValueError("Minimax H3 Long Generation: carry_prefix_frames ({}) must be less than window_frames ({}), "
-                                 "so each window has new frames to make.".format(carry_prefix_frames, window_frames))
-            overlap, carry, mode = carry_prefix_frames, 0, "prefix"
-        else:
-            overlap, mode = overlap_frames, "guide"
-            carry = carry_prefix_frames if carry_prefix_frames < overlap_frames else 0
-        wrapper = WindowsWrapper(window_frames, overlap, True, 0, 0, 0, False,
-                                 min_final_window_frames if short_final_window else 0,
-                                 schedule=parse_schedule(prompt_schedule), image_policy=first_last_images,
-                                 continuous=continuous_shot, carry_frames=carry, carry_mode=mode, skip_tail=skip_tail,
-                                 keystone=keystone, keystone_step=keystone_step,
-                                 audio_fade_ticks=audio_ticks(audio_fade_frames) if audio_fade_frames > 0 else 0,
-                                 hard_cuts=hard_cuts, auto_windows=auto_windows, memory_frames=memory_frames,
-                                 voice_memory=voice_memory, memory_vae=vae, look_lock=look_lock,
-                                 keystone_strength=keystone_strength)
-        return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
+        return long_generation(model, clip, prompt_schedule, continuous_shot, window_frames,
+                               min_final_window_frames if short_final_window else 0, carry_mode, carry_prefix_frames,
+                               overlap_frames, first_last_images, skip_tail, keystone, keystone_step, audio_fade_frames,
+                               hard_cuts, auto_windows, memory_frames, voice_memory, vae, look_lock, keystone_strength)
+
+
+class MiniMaxH3LongGenerationV2(io.ComfyNode):
+    """Long Generation with window_mode in place of auto_windows. Settings that both nodes have are taken from the OLD
+    node; only the window settings are new."""
+
+    @classmethod
+    def define_schema(cls):
+        schema = MiniMaxH3LongGeneration.define_schema()
+        inputs = {i.id: i for i in schema.inputs}
+        inputs["carry_prefix_frames"].tooltip = inputs["carry_prefix_frames"].tooltip.replace(
+            "less than window_frames", "less than max_window_frames (Auto) or window_frames (Manual)")
+        inputs["prompt_schedule"].tooltip += (
+            "\nAutomatic timing: write one action per line with no times at all, here or under 'Timeline:' in the "
+            "conditioning prompt, and the video's length is divided between them. The console shows the times.")
+        inputs["window_frames"].tooltip = "Manual: " + inputs["window_frames"].tooltip
+        inputs["window_mode"] = io.Combo.Input(
+            "window_mode", options=["Auto", "Manual"], default="Auto",
+            tooltip="Auto (default): windows follow the timeline. Each line gets a window of its own, as long as that line "
+                    "(plus the frames carried in), so every action or sentence is made whole inside one window. A line "
+                    "under about 17 frames joins the next one. With no timeline, windows of max_window_frames are used. "
+                    "Manual: every window has the same length, window_frames.")
+        inputs["max_window_frames"] = io.Int.Input(
+            "max_window_frames", default=124, min=22, max=3600, step=17,
+            tooltip="Auto: the longest window (17k+5). 124 = 5.2 s. A longer line is split into windows of this length "
+                    "plus a shorter one for the rest. Keep it inside what works natively for you.")
+        schema.node_id = "MiniMaxH3LongGenerationV2"
+        schema.display_name = "Minimax H3 Long Generation (mo-akkakk)"
+        schema.inputs = [inputs[name] for name in (
+            "model", "clip", "vae", "prompt_schedule",
+            "window_mode", "max_window_frames", "window_frames", "short_final_window", "min_final_window_frames",
+            "carry_mode", "carry_prefix_frames", "overlap_frames",
+            "continuous_shot", "hard_cuts", "memory_frames", "voice_memory", "first_last_images",
+            "keystone", "keystone_strength", "keystone_step", "skip_tail", "look_lock", "audio_fade_frames")]
+        return schema
+
+    @classmethod
+    def execute(cls, model, prompt_schedule, window_mode, max_window_frames, window_frames, short_final_window,
+                min_final_window_frames, carry_mode, carry_prefix_frames, overlap_frames, continuous_shot, hard_cuts,
+                memory_frames, voice_memory, first_last_images, keystone, keystone_strength, keystone_step, skip_tail,
+                look_lock, audio_fade_frames, clip=None, vae=None) -> io.NodeOutput:
+        auto = window_mode == "Auto"
+        return long_generation(model, clip, prompt_schedule, continuous_shot, max_window_frames if auto else window_frames,
+                               min_final_window_frames if short_final_window and not auto else 0, carry_mode,
+                               carry_prefix_frames, overlap_frames, first_last_images, skip_tail, keystone, keystone_step,
+                               audio_fade_frames, hard_cuts, auto, memory_frames, voice_memory, vae, look_lock,
+                               keystone_strength, late_join=True,
+                               window_setting="max_window_frames" if auto else "window_frames", auto_time=True)
 
 
 MAX_GUIDES = 16
@@ -673,8 +736,8 @@ class MiniMaxH3TimelineRead(io.ComfyNode):
 
 class MiniMaxH3WindowExtension(ComfyExtension):
     async def get_node_list(self):
-        return [MiniMaxH3TemporalWindow, MiniMaxH3LongGeneration, MiniMaxH3MultiGuide, MiniMaxH3V2V,
-                MiniMaxH3ReferenceToVideoHiRes, MiniMaxH3ExtendVideo, MiniMaxH3TimelineEditor,
+        return [MiniMaxH3TemporalWindow, MiniMaxH3LongGeneration, MiniMaxH3LongGenerationV2, MiniMaxH3MultiGuide,
+                MiniMaxH3V2V, MiniMaxH3ReferenceToVideoHiRes, MiniMaxH3ExtendVideo, MiniMaxH3TimelineEditor,
                 MiniMaxH3TimelineRead]
 
 

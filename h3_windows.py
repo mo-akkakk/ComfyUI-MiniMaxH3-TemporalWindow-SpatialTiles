@@ -666,6 +666,14 @@ def auto_ends(line_frames, latent_t):
     return ends + [latent_t]
 
 
+def snap_late(second):
+    """late_join: the frame a line's window is planned for. A window can only end on 17k+5 frames; when that is just one
+    frame after the line starts, the line counts as starting there, so its window joins 0.04 s late instead of up to
+    0.67 s early. Never later than MIN_LINE after the line, or the window before it would be told the line too."""
+    f = int(round(second * FPS))
+    return f + 1 if f % 17 == 4 and f + 1 - second * FPS <= 1.0 + 1e-6 else f
+
+
 def plan_auto_windows(latent_t, line_frames, window_frames, overlap_frames, skip_tokens=0):
     """auto_windows: one window per timeline line, as long as the line (plus the frames carried in): a short line
     gets a short window. A line longer than window_frames is split into window_frames windows plus a shorter one
@@ -737,6 +745,70 @@ def has_speech(text):
     """True if someone speaks in a timeline line. When in doubt True: such a line is told to one window only, as a
     second window would say the words again."""
     return bool(SPOKEN.search(text) or SPEAKS_VERB.search(NOT_SPEAKING.sub(" ", text)))
+
+
+WORDS_PER_S = 2.5       # automatic timing: talking speed
+LINE_PAUSE = 1.0        # and the seconds around the words of a spoken line
+SILENT_MIN = 2.0        # the least a line without spoken words needs
+
+
+def untimed_lines(text):
+    """The lines of a timeline that has no times at all, one action each; None when any line has a time."""
+    lines = [r.strip() for r in (text or "").splitlines()]
+    lines = [r for r in lines if r and not r.startswith("#") and r.lower().rstrip(":") != "timeline"]
+    if not lines or any(LINE_RANGE.match(r) or LINE_START.match(r) for r in lines):
+        return None
+    return lines
+
+
+def untimed_prompt(prompt):
+    """(scene, lines) of a prompt whose "Timeline:" heading is followed by lines without times, else None."""
+    rows = (prompt or "").splitlines()
+    at = next((i for i, r in enumerate(rows) if r.strip().lower() == "timeline:"), None)
+    if at is None or any(LINE_RANGE.match(r.strip()) for r in rows):
+        return None
+    lines = untimed_lines("\n".join(rows[at + 1:]))
+    return ("\n".join(rows[:at]).strip(), lines) if lines else None
+
+
+def spoken_words(text):
+    """How many words are said in a timeline line (in <d> or quotes). Chinese and Japanese are written without spaces:
+    a character there counts as about half a word."""
+    said = " ".join(re.sub(r"</?d>|\[[^\]]*\]", " ", m, flags=re.IGNORECASE) for m in SPOKEN.findall(text))
+    cjk = r"[\u3040-\u30ff\u3400-\u9fff]"
+    return len(re.findall(cjk, said)) * 0.5 + len(re.findall(r"\w+(?:['\u2019-]\w+)*", re.sub(cjk, " ", said)))
+
+
+def auto_times(lines, start, end, joins=()):
+    """Automatic timing: [(start, end, text)] in seconds for lines without times, sharing the frames start..end. A spoken
+    line gets the time its words need, the others share the rest equally; if there is too little for all, every line is
+    cut by the same factor. Each line starts where a window can end (17k+5 frames), or at one of `joins` (the ends of
+    fixed windows) when that is within 17 frames."""
+    total, n = (end - start) / FPS, len(lines)
+    words = [spoken_words(t) for t in lines]
+    need = [w / WORDS_PER_S + LINE_PAUSE if w else SILENT_MIN for w in words]
+    silent = words.count(0)
+    if sum(need) > total:
+        logging.warning("MiniMax H3 Long Generation: the {} timeline lines need about {:.0f} s, but there are only {:.1f} s: "
+                        "every line gets less time than it needs. Make the video longer or use fewer lines.".format(
+                            n, math.ceil(sum(need)), total))
+    if sum(need) > total or not silent:
+        need = [x * total / sum(need) for x in need]
+    else:
+        rest = (total - sum(x for x, w in zip(need, words) if w)) / silent
+        need = [x if w else rest for x, w in zip(need, words)]
+    at, t = [start], start
+    for i in range(1, n):
+        t += need[i - 1] * FPS
+        lo = math.ceil((at[-1] + 17 - 5) / 17)            # every line at least 17 frames
+        hi = (end - 17 * (n - i) - 5) // 17
+        if lo > hi:                                       # more lines than the grid has room for
+            at.append(max(at[-1], int(round(t))))
+            continue
+        f = min(max(int(round((t - 5) / 17)), lo), hi) * 17 + 5
+        near = [j for j in joins if abs(j - t) <= 17 and lo * 17 + 5 <= j <= hi * 17 + 5]
+        at.append(min(near, key=lambda j: abs(j - t)) if near else f)
+    return [(a / FPS, b / FPS, text) for a, b, text in zip(at, at[1:] + [end], lines)]
 
 
 def going_on_text(text):
@@ -844,7 +916,8 @@ class WindowsWrapper:
                  plate=None, vae=None, plate_scale=1.0, schedule=None, image_policy="own_window", continuous=True,
                  tile_counts=None, carry_frames=0, carry_mode="guide", skip_tail=False, keystone=False,
                  keystone_step=1, audio_fade_ticks=0, hard_cuts=False, auto_windows=False, memory_frames=0,
-                 voice_memory=False, memory_vae=None, look_lock=False, keystone_strength="normal"):
+                 voice_memory=False, memory_vae=None, look_lock=False, keystone_strength="normal",
+                 late_join=False, window_setting="window_frames", auto_time=None):
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
@@ -882,6 +955,13 @@ class WindowsWrapper:
         self.hard_cuts = hard_cuts
         # Long Generation: one window per timeline line, as long as that line (window_frames = the longest window)
         self.auto_windows = auto_windows
+        # auto_windows: a window may end one frame after the next line starts (snap_late). Off in the OLD node, so
+        # saved workflows keep their windows
+        self.late_join = late_join
+        # automatic timing of lines without times: None = off (the OLD node), else the prompt_schedule text. The times
+        # depend on the video's length, so they are worked out for every run (time_lines)
+        self.auto_time = auto_time
+        self.window_setting = window_setting    # the node's name for window_frames, for the console
         # Long Generation: earlier stills / voices given to later windows as references (h3_memory)
         self.memory_frames = memory_frames
         self.voice_memory = voice_memory
@@ -889,6 +969,41 @@ class WindowsWrapper:
         # Long Generation: pull each window's colour and brightness back to its shot's first window (h3_look)
         self.look_lock = look_lock
         self.warned = set()
+
+    def time_lines(self, guider, start, end, windows):
+        """Automatic timing: give the lines without times (in prompt_schedule, or under "Timeline:" in the prompt) their
+        times for this run. A prompt gets them written in as [start-end] lines, in a copy of the conditioning."""
+        joins = []
+        if not self.auto_windows and not self.hard_cuts:
+            skip = CLIP_TOKENS if self.skip_tail else 0
+            joins = [frames_for_tokens(a + b - skip) for a, b in windows[:-1]]
+        shown = False
+
+        def timed(lines):
+            nonlocal shown
+            out = auto_times(lines, start, end, joins)
+            if not shown:
+                shown = True
+                logging.info("MiniMax H3 Long Generation: automatic timing, no times were written:\n{}".format("\n".join(
+                    "[{:.2f}s-{:.2f}s] {}".format(*e) for e in out)))
+            return out
+        lines = untimed_lines(self.auto_time)
+        if lines:
+            self.schedule = timed(lines)
+        conds = {}
+        for name in sorted(guider.conds, key=lambda k: k != "positive"):
+            conds[name] = []
+            for c in guider.conds[name]:
+                src = c.get(TEXT_SOURCE)
+                found = untimed_prompt(src["text"]) if src is not None else None
+                if found is not None:
+                    # prompt_schedule wins over the prompt's own lines, which are then only taken out of the scene
+                    rows = self.schedule or timed(found[1])
+                    text = found[0] + "\n\nTimeline:\n" + "\n".join(
+                        "[{:.4f}s-{:.4f}s] {}".format(a, end / FPS if b is None else b, t.replace("\n", " ")) for a, b, t in rows)
+                    c = dict(c, **{TEXT_SOURCE: dict(src, text=text.strip())})
+                conds[name].append(c)
+        guider.conds = {k: conds[k] for k in guider.conds}
 
     def cut_entries(self, guider):
         """The timeline the cuts come from: prompt_schedule, or the [start-end] lines of the conditioning prompt."""
@@ -1012,9 +1127,10 @@ class WindowsWrapper:
                     first = split[line][0] if line in split else frames_for_tokens(windows[k - 1][0])
                     split[line] = (first, frames_for_tokens(t0 + tn), entries[i])
             for first, end, (s, _, text) in split.values():
-                logging.warning("MiniMax H3 Long Generation: the spoken line at {} is longer than window_frames ({}), so "
-                                "its last part is a window of its own, told to go on without speech. window_frames {} keeps "
-                                "it whole: \"{}\"".format(fmt_s(s), self.window_frames, end - first,
+                logging.warning("MiniMax H3 Long Generation: the spoken line at {} is longer than {} ({}), so "
+                                "its last part is a window of its own, told to go on without speech. {} {} keeps "
+                                "it whole: \"{}\"".format(fmt_s(s), self.window_setting, self.window_frames,
+                                                        self.window_setting, end - first,
                                                         text if len(text) <= 80 else text[:77] + "..."))
         img_at = {}
         for lst in conds.values():
@@ -1229,13 +1345,16 @@ class WindowsWrapper:
         kept, gap_end = 0, frames_for_tokens(latent_t)
         if masks is not None and self.schedule is not None:
             kept, gap_end = kept_gap(masks[0])
+        if self.auto_time is not None:
+            self.time_lines(executor.class_obj, kept, gap_end, windows)
         cut_at, shots = set(), []
         auto_lines, first_line = None, 0
         if self.hard_cuts and self.schedule is not None:
             shots = plan_shots(self.cut_entries(executor.class_obj), latent_t)
         if self.auto_windows and self.schedule is not None:
             ents = place_lines(self.cut_entries(executor.class_obj), kept / FPS, gap_end / FPS, shots)
-            auto_lines = [int(round(s0 * FPS)) for s0, _, _ in ents[1:]]
+            frame_of = snap_late if self.late_join else lambda s0: int(round(s0 * FPS))
+            auto_lines = [frame_of(s0) for s0, _, _ in ents[1:]]
             if ents:
                 first_line = int(round(ents[0][0] * FPS))          # 0, unless it was moved to the end of a kept opening
                 windows = plan_auto_windows(latent_t, ([first_line] if first_line else []) + auto_lines,
