@@ -725,6 +725,20 @@ MIN_LINE = 0.05
 SPOKEN = re.compile(r"<d>.*?(?:</d>|$)|\"[^\"]*\"|\u201c[^\u201d]*\u201d", re.IGNORECASE | re.DOTALL)
 
 
+# a line that has someone speak without quotes or <d>: "he says hello", "she whispers his name"
+SPEAKS = (r"(?:say(?:s|ing)?|said|speak(?:s|ing)?|spoken|talk(?:s|ing)?|tell(?:s|ing)?|ask(?:s|ing)?|repl(?:y|ies|ying)|"
+          r"answer(?:s|ing)?|whisper(?:s|ing)?|shout(?:s|ing)?|yell(?:s|ing)?|sing(?:s|ing)?|narrat(?:es|ing|or|ion))\b")
+SPEAKS_VERB = re.compile(r"\b" + SPEAKS, re.IGNORECASE)
+NOT_SPEAKING = re.compile(r"\b(?:nobody|no[ -]one|not|\w+n['\u2019]t|without|never|stops?|stopped)\s+(?:is\s+|anyone\s+)?"
+                          + SPEAKS, re.IGNORECASE)
+
+
+def has_speech(text):
+    """True if someone speaks in a timeline line. When in doubt True: such a line is told to one window only, as a
+    second window would say the words again."""
+    return bool(SPOKEN.search(text) or SPEAKS_VERB.search(NOT_SPEAKING.sub(" ", text)))
+
+
 def going_on_text(text):
     """What a window is told while a line that an earlier window was given still runs: the same shot goes on. A line
     without speech is repeated, as its action may still be running. Of a line with speech only the first sentence
@@ -756,25 +770,39 @@ def running_line(entries, new_from, since=0.0, snap=0.0):
     return out
 
 
-def window_timeline(entries, ws, we, new_from=None, snap=0.0, going_on=None):
+def window_timeline(entries, ws, we, new_from=None, snap=0.0, going_on=None, silent_since=None,
+                    carried_only=False):
     """Timeline lines for a window [ws, we) seconds, in the window's own time (it starts at 0 s).
     Every action that falls inside the window is listed, even one that starts near its end, so H3 sees
     what is coming and sets it up inside the same shot instead of cutting to it in the next window.
     new_from: second where the window's new frames start (after the carried frames). An action that starts
     before it was already given to an earlier window, so it is left out: a window is told only what is
     still to come, and does not do an action (or say a line) a second time.
+    silent_since: lines without speech that start at this second or later are the exception: every window they run
+    through is told them, also for the carried frames, so it knows what is in the shot and what is still happening.
+    Without that, a long action was told to its first window alone and H3 fell back to the scene.
+    carried_only (auto_windows): such a line is told for the carried frames alone, up to new_from; what goes on after
+    that is said by going_on.
     An action that starts within MIN_LINE of a window's end is too late for that window, so the next one gets it.
     snap (auto_windows): when the first line still to come starts up to `snap` seconds after new_from, it starts at
     new_from instead. A window can only end on H3's 17-frame grid, so it ends a little before the next line's time;
     without this, those frames have no line and H3 fills them with something of its own.
     going_on (auto_windows): index of the line that an earlier window was told and that still runs at new_from. Until
     the next line, or its own end, the window is told that this shot goes on (going_on_text)."""
-    lines, first, next_at = [], True, we
+    lines, carried, first, next_at = [], [], True, we
     for i, (start, e, text) in enumerate(entries):
         if new_from is not None and new_from > ws + 1e-6:
             if new_from - start > MIN_LINE:
-                continue
-            start = max(start, new_from)
+                if silent_since is None or start < silent_since - MIN_LINE or has_speech(text):
+                    continue
+                if carried_only:
+                    end = e if e is not None else (entries[i + 1][0] if i + 1 < len(entries) else float("inf"))
+                    a, b = max(start, ws), min(end, new_from)
+                    if b - a > MIN_LINE:
+                        carried.append("[{}-{}] {}".format(fmt_s(a - ws), fmt_s(b - ws), text))
+                    continue
+            else:
+                start = max(start, new_from)
         end = e if e is not None else (entries[i + 1][0] if i + 1 < len(entries) else float("inf"))
         if first and new_from is not None and 0 < start - new_from <= snap + 1e-6:
             start = new_from
@@ -788,7 +816,7 @@ def window_timeline(entries, ws, we, new_from=None, snap=0.0, going_on=None):
         end = next_at if e is None else min(e, next_at)
         if end - new_from > MIN_LINE:
             lines.insert(0, "[{}-{}] {}".format(fmt_s(new_from - ws), fmt_s(end - ws), going_on_text(text)))
-    return lines
+    return carried + lines
 
 
 def window_prompt(scene, lines, continuous):
@@ -959,7 +987,9 @@ class WindowsWrapper:
                 else:
                     cache[key] = window_prompt(scene, window_timeline(entries, f0 / FPS, (f0 + frames) / FPS,
                                                                           new_at.get(f0, f0) / FPS,
-                                                                          snap, going_on(entries, f0)), self.continuous)
+                                                                          snap, going_on(entries, f0),
+                                                                          frozen / FPS, self.auto_windows),
+                                               self.continuous)
                 keep = window_pictures(f0)
                 if keep is not None:
                     cache[key] = renumber_pictures(cache[key], keep)

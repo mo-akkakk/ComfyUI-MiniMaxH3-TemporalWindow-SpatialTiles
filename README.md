@@ -23,6 +23,11 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 ## What's new
 
+**1.15.2**
+- Long Generation, fixed windows: a long action without speech is told to every window it runs through again, as before 1.8.0. Since then only the window where it started was told, so the next window had nothing to go on with and H3 could jump back to the opening view at the window join. In two test renders the jumps this caused were gone. Spoken lines are still told to one window only.
+- `auto_windows`: each window is also told the silent action in its carried frames (`[0s-0.9s] the foot lands`, then its own line), so H3 knows what is already in the shot. Not tried in a full render yet.
+- Good to know: a long silent action can start again after a window join. Split it into lines that each say what happens then, and keep camera moves and "the first frame" in the timeline, not in the scene text, because every window is told the scene.
+
 **1.15.1**
 - Long Generation after kept footage (Video Regenerate/Extend, Extend Video): a timeline line that starts before the kept part ends, but lies mostly in the part to make, is no longer left out. It now starts where the kept part ends, so the times need not match exactly (`[3.4s-7s]` when the kept part ends at 3.54 s). Lines that lie mostly in the kept part are still left out, so nothing is said twice.
 - `auto_windows` after kept footage (Video Regenerate/Extend, Extend Video): a line written right where the kept part ends (`3.5s` when it ends at 3.54 s) and too long for one window still left its second window without a line, so H3 could cut to something else there. That window is now told that the same shot goes on.
@@ -409,20 +414,25 @@ A cinematic medium shot of a young man with short dark hair, round glasses and a
 15s: he pushes open the bakery door and steps inside
 ```
 
-Each window then gets the scene plus the actions that are still to come in it, re-timed so the window starts at 0 s — the way MiniMax's own templates write prompts. An action that started before the window's new frames (in an earlier window, or in the carried frames) is left out: it has already been done, so the window does not do it — or say the line — a second time. For example, with the default 124-frame windows and a 39-frame prefix, the window covering 7.1–12.2 s makes new frames from 8.7 s. "he slows down and stops" (from 5 s) is already done, so it gets:
+Each window then gets the scene plus its part of the timeline, re-timed so the window starts at 0 s — the way MiniMax's own templates write prompts:
+- **An action without speech** goes to every window it runs through, also for the carried frames, so each window knows what is in the shot and what is still happening.
+- **A line with speech** (`<d>`, quotes, or words like "says" or "whispers") goes only to the window it starts in, so it is not said a second time.
+
+For example, with the default 124-frame windows and a 39-frame prefix, the window covering 7.1–12.2 s makes new frames from 8.7 s, and gets:
 ```
 <the scene>
 
 Timeline:
+[0s-2.9s] he slows down and stops in front of the bakery window
 [2.9s-5.2s] he smiles and points at a cake behind the glass
 
 One continuous shot, no cuts.
 ```
-A window with nothing new to start gets the scene alone and simply continues what the carried frames show. The console prints every window's prompt, so you can check what each one received.
+A quick action written as a long line ("he opens the door" for 6 s) can happen twice: end its line when the action ends, and add a line for what comes after. A window with no line gets the scene alone and simply continues what the carried frames show. The console prints every window's prompt, so you can check what each one received.
 
 #### Timeline in the prompt box (no prompt_schedule)
 
-You do not need `prompt_schedule` at all. Leave it empty and write the whole prompt — scene and timeline — in the Reference to Video (or Image to Video / first-last) prompt box, with every timed line as a `[start-end]` range. The node finds those lines, splits them across the windows and re-times them exactly as it does a schedule (each window gets the scene plus its own lines; a line goes to one window only):
+You do not need `prompt_schedule` at all. Leave it empty and write the whole prompt — scene and timeline — in the Reference to Video (or Image to Video / first-last) prompt box, with every timed line as a `[start-end]` range. The node finds those lines, splits them across the windows and re-times them exactly as it does a schedule (each window gets the scene plus its own lines):
 ```
 <Picture 1> is the man, shown in a character sheet. <Picture 2> is the environment he walks through.
 A cinematic full-body shot of the man from <Picture 1> walking slowly toward the camera through <Picture 2>. He holds a wooden pipe.
@@ -446,7 +456,7 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 #### Auto windows
 
 With **`auto_windows`** on, the windows follow your timeline instead of a fixed length: each line gets a window of its own, as long as that line (plus the frames carried in). A short action gets a short window, and every action or sentence is made whole inside one window instead of being cut at a window join.
-- **`window_frames` is the longest window.** A line longer than that is split into windows of that length plus a shorter one for the rest. Only the first of them is told the line; the others are told that the same shot goes on and nobody speaks. For a spoken line it is better not to split it: the console says which `window_frames` keeps it whole (if your VRAM allows it).
+- **`window_frames` is the longest window.** A line longer than that is split into windows of that length plus a shorter one for the rest. Only the first of them is told the line; the others are told that the same shot goes on and nobody speaks. A window is also told the silent action in its carried frames, so it knows what is already in the shot. For a spoken line it is better not to split it: the console says which `window_frames` keeps it whole (if your VRAM allows it).
 - **Windows still carry on from each other** (prefix or carry_frames, skip_tail, keystone), exactly as with fixed windows.
 - **Each window ends just before the next line starts**, on H3's grid (window lengths are 17k+5 frames), so a window may end up to 16 frames before its line ends. The next line then starts right there, so no frames are left without a line.
 - **A line under about 17 frames joins the next one** — a window that short would only add a join.
@@ -562,7 +572,7 @@ Run this from the ComfyUI root. The tests run ComfyUI's real H3 conditioning, mo
 - each tile's plate crop lands exactly on the tile, and is a plain slice when plate and output are the same size;
 - with `plate`, every tile's reference is encoded from its exact crop of the plate, and `plate_scale` sizes it;
 - with `tile_carry` = `sync`, a window is one sampling run over the whole frame: every model call is split into the tiles (each with its own crop of the references, frame guides and prompt) and the tiles' predictions are feather-blended after every step, so they converge on one picture; with `own_tile`/`blended` each tile is sampled on its own and continues from its own (or the blended) frames; the soundtrack comes from the first tile (or the input);
-- Long Generation: the timeline is parsed and re-timed per window, each window's prompt is the scene plus the actions still to come in it (actions already started are left out), and first/last images go only to their own window.
+- Long Generation: the timeline is parsed and re-timed per window, each window's prompt is the scene plus the silent actions that run through it and the spoken lines that start in it, and first/last images go only to their own window.
 
 ## Limits
 

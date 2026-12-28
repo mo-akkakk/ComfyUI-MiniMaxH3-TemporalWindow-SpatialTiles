@@ -592,16 +592,17 @@ def test_long_generation(model):
         for k, (t0, tn) in enumerate(windows):
             f0, f1 = hw.frames_for_tokens(t0), hw.frames_for_tokens(t0 + tn)
             text, imgs, _ = enc[k]
-            want = hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24, nf[k]), True)
+            want = hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24, nf[k], silent_since=0.0), True)
             ok &= text == want and text.startswith("A snowy street at dusk.") and text.endswith("One continuous shot, no cuts.")
-            told += [a for a in ("walks in", "sits down", "looks out") if a in text]
+            told.append([a for a in ("walks in", "sits down", "looks out") if a in text])
+            ok &= told[-1] == [a for a, s, e in (("walks in", 0, 2), ("sits down", 2, 4.5), ("looks out", 4.5, 99))
+                               if min(e, f1 / 24) - max(s, f0 / 24) > hw.MIN_LINE]
             if policy == "own_window":
                 want_imgs = [v for v, fi in ((0.2, 0), (0.8, total - 1)) if f0 <= fi < f1]
             else:
                 want_imgs = [0.2, 0.8]
             ok &= [round(float(im.mean()), 1) for im in imgs] == want_imgs
-        ok &= sorted(told) == ["looks out", "sits down", "walks in"]  # every action told once, to one window
-        check("long generation ({}): {} windows each get the scene + the actions still to come, each action told once; first/last images {}".format(
+        check("long generation ({}): {} windows each get the scene + every silent action that runs through them; first/last images {}".format(
             policy, len(windows), "only in their own window" if policy == "own_window" else "in every window"), bool(ok))
         if policy == "own_window":
             print("    e.g. window 2 prompt:", repr(enc[1][0]))
@@ -615,7 +616,7 @@ def test_long_generation(model):
     windows = hw.plan_windows(lat["samples"].unbind()[0].shape[2], 56, 22)
     ok = len(enc) == len(windows) and len(enc[0][1]) == 1 and all(len(e[1]) == 0 for e in enc[1:])
     f0 = hw.frames_for_tokens(windows[1][0]) / 24
-    lines = hw.window_timeline(hw.split_timeline(prompt)[1], f0, f0 + 56 / 24, new_froms(windows)[1])
+    lines = hw.window_timeline(hw.split_timeline(prompt)[1], f0, f0 + 56 / 24, new_froms(windows)[1], silent_since=0.0)
     ok &= enc[1][0] == hw.window_prompt("Look: snowy dusk.", lines, False)
     check("long generation without a schedule: a Timeline in the prompt is re-timed per window; the first image only in window 1", ok)
     log = []
@@ -857,7 +858,7 @@ def test_long_generation_prefix(model):
     for k, (t0, tn) in enumerate(windows):
         p = pieces[k]
         f0, f1 = hw.frames_for_tokens(t0), hw.frames_for_tokens(t0 + tn)
-        ok &= enc[k][0] == hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24, new_froms(windows)[k]), True)
+        ok &= enc[k][0] == hw.window_prompt("A snowy street at dusk.", hw.window_timeline(entries, f0 / 24, f1 / 24, new_froms(windows)[k], silent_since=0.0), True)
         carry, kfs = kf_seen[-len(windows) + k][1], kf_seen[-len(windows) + k][2]
         ok &= carry is None  # prefix: no guide clip
         # the first image is a guide only in window 1, the last image only in the last window
@@ -1023,9 +1024,11 @@ def test_extend(model):
     ok = torch.allclose(out[0][:, :, :tk].float(), v[:, :, :tk].float(), atol=1e-4)
     ok &= torch.allclose(out[1][..., :ticks].float(), a[..., :ticks].float(), atol=1e-4)
     ok &= not any("walks in" in t or "sits down" in t for t in texts)   # 0 s and 2 s: inside the 3.75 s clip
-    ok &= sum("looks out" in t for t in texts) == 1 and sum("waves" in t for t in texts) == 1
+    spans = [(hw.frames_for_tokens(t) / 24, hw.frames_for_tokens(t + n) / 24) for t, n in hw.plan_windows(v.shape[2], 56, 22)]
+    for x, b, e in (("looks out", 4.5, 6), ("waves", 6, 99)):       # silent: told to every window they run through
+        ok &= [x in t for t in texts] == [min(e, w1) - max(b, w0) > hw.MIN_LINE for w0, w1 in spans]
     check("Extend Video + Long Generation: the clip is kept through the windows, timeline actions inside the clip "
-          "are left out, later ones told once", bool(ok))
+          "are left out, later ones told to the windows they run through", bool(ok))
     print("    window prompts:", [t.split("Timeline:")[-1].strip()[:60] for t in texts])
 
 
@@ -1478,10 +1481,14 @@ def test_auto_windows(model):
     texts = [e[0] for e in log[n0:]]
     acts = ["walks in", "sits down", "looks out", "waves"]
     told = [[a for a in acts if a in t] for t in texts]
-    ok = len(pieces) == len(texts) == 4 and told == [[a] for a in acts] and bool(torch.isfinite(out[0]).all())
+    ok = len(pieces) == len(texts) == 4 and told == [acts[max(0, k - 1):k + 1] for k in range(4)]
+    ok &= bool(torch.isfinite(out[0]).all())
+    for k in range(1, 4):       # the line before it only for the 22 carried frames, then its own
+        tl = [x for x in texts[k].splitlines() if x.startswith("[")]
+        ok &= len(tl) == 2 and tl[0].startswith("[0s-0.9s]") and acts[k - 1] in tl[0] and tl[1].startswith("[0.9s-") and acts[k] in tl[1]
     for p_ in pieces[1:]:
         ok &= p_["mask"] is not None and bool((p_["mask"][0][:, :, :hw.tokens_for_frames(22)] == 0).all())
-    check("auto_windows through Long Generation: 4 lines -> 4 windows, each told its own line, carrying on as usual: "
+    check("auto_windows through Long Generation: 4 lines -> 4 windows, each told the action in its carried frames, then its own line: "
           "{}".format(told), bool(ok))
 
 
@@ -1665,6 +1672,59 @@ def test_kept_footage(model):
           "the only line, with fixed windows and with memory", ok, "" if ok else str(results))
 
 
+def test_silent_lines():
+    """Fixed windows: a silent line goes to every window it runs through, a spoken one only to the window it starts in."""
+    F, T = hw.frames_for_tokens, hw.tokens_for_frames(328)
+
+    def prompts(text, auto=False, frozen=0, shots=(), hard=False, carry=5, window=90):
+        w = hw.WindowsWrapper(window, carry, True, 0, 0, 0, False, schedule=[], carry_mode="prefix", auto_windows=auto, hard_cuts=hard)
+        cut_at = set()
+        if hard:
+            shots = hw.plan_shots(hw.split_timeline(text)[1], T)
+            starts = [round(s * 24) for s, _, _ in hw.split_timeline(text)[1][1:]] if auto else None
+            windows, cut_at = hw.plan_shot_windows(T, shots, window, carry, auto_lines=starts)
+        elif auto:
+            windows = hw.plan_auto_windows(T, [round(s * 24) for s, _, _ in hw.split_timeline(text)[1][1:]], window, carry)
+        else:
+            windows = hw.plan_windows(T, window, carry)
+        conds = {"positive": [{hw.TEXT_SOURCE: {"text": text, "items": []}}]}
+        gen = w.generation_state(windows, conds, T, frozen, shots, cut_at)
+        return [gen["compose"](text, F(a), F(a + b) - F(a)) for a, b in windows]
+
+    def told(text, word, **kw):
+        return [word in p for p in prompts(text, **kw)]
+    base = "An alley.\n[0s-3s] He walks.\n[3s-6s] Footsteps.\n[6s-7.5s] A foot lands.\n[7.5s-13.7s] "
+    titan = base + "The camera tilts up the titan."
+    p = prompts(titan)                       # windows 0-89, 85-174, 170-259, 238-327
+    ok = "[0s-0.4s] A foot lands.\n[0.4s-3.8s] The camera tilts" in p[2] and "[0s-3.8s] The camera tilts" in p[3]
+    ok &= told(titan, "foot lands") == [False, True, True, False] and told(titan, "tilts") == [False, False, True, True]
+    for words in ('He says, <d>Run.</d>', 'He says "run".', "He whispers to run.", "He is telling them to run."):
+        ok &= told(base + "The titan. " + words, "titan") == [False, False, True, False]
+    ok &= not any(hw.has_speech(x) for x in ("A deep growl; the man's breathing stops.", "He walks on. Nobody speaks.",
+                                             "She doesn't say anything.", "He stops talking.", "He walks without speaking."))
+    ok &= all(hw.has_speech(x) for x in ("He never speaks to her, then says hello.", "\u201cRun\u201d", "They are talking."))
+    ok &= not any(told(titan, "He walks", frozen=90)) and told(titan, "tilts", frozen=90)[2:] == [True, True]   # kept footage
+    cut = "An alley.\n[0s-7s] He walks.\n[7s-13.7s] Hard cut to a wide shot."
+    q = prompts(cut, hard=True)
+    n = sum("He walks" in x for x in q)
+    ok &= n > 1 and all(("He walks" in x) != ("wide shot" in x.lower()) for x in q) and len(q) > n + 1
+    auto = prompts(titan, auto=True)
+    # auto_windows: a silent line before a join is told for the carried frames only, then the window's own line
+    ok &= sum("goes on" in x for x in auto) >= 1
+    p2 = prompts(titan, auto=True, carry=22, window=73)      # windows 0-55, 34-106, 85-140, 119-174, 153-225 ...
+    ok &= "Timeline:\n[0s-0.9s] A foot lands.\n[0.9s-3s] The camera tilts" in p2[4]
+    ok &= "Timeline:\n[0s-0.9s] Footsteps.\n[0.9s-2.3s] The same shot goes on" in p2[2]
+    ok &= "Timeline:\n[0s-0.9s] Footsteps.\n[0.9s-2.3s] A foot lands." in p2[3]
+    for words in ("He says, <d>Run.</d>", "He whispers to run."):
+        spoken = prompts(titan.replace("A foot lands.", "A foot lands. " + words), auto=True, carry=22, window=73)
+        ok &= sum(words in x for x in spoken) == 1 and "Timeline:\n[0.9s-3s] The camera tilts" in spoken[4]
+    ok &= not any("He walks" in x for x in prompts(titan, auto=True, frozen=90, carry=22, window=73))
+    both = prompts(cut, auto=True, hard=True, carry=22, window=73)
+    ok &= all(("He walks" in x) != ("wide shot" in x.lower()) for x in both)
+    check("silent lines: told to every window they run through, spoken lines to one only; not across a hard cut, not for "
+          "kept footage; auto_windows: for the carried frames only", bool(ok))
+
+
 def test_no_lost_lines():
     """Wherever a line starts, some window is told it, and only one: also when it starts right at a window join."""
     F, lost, twice, n = hw.frames_for_tokens, [], [], 0
@@ -1672,7 +1732,7 @@ def test_no_lost_lines():
         T, total = hw.tokens_for_frames(frames), frames / 24
         for k in range(50, int(total * 100) - 60):
             s = k / 100
-            text = "Scene.\n[0s-{0}s] aaa\n[{0}s-{1:.2f}s] bbb".format(s, total)
+            text = "Scene.\n[0s-{0}s] aaa\n[{0}s-{1:.2f}s] bbb".format(s, total).replace("bbb", "bbb <d>Hi.</d>")
             w = hw.WindowsWrapper(124, ov, True, 0, 0, 0, False, schedule=[], carry_mode="prefix", auto_windows=auto)
             windows = hw.plan_auto_windows(T, [round(s * 24)], 124, ov) if auto else hw.plan_windows(T, 124, ov)
             conds = {"positive": [{hw.TEXT_SOURCE: {"text": text, "items": []}}]}
@@ -1686,7 +1746,7 @@ def test_no_lost_lines():
             n += 1
             lost += [(frames, auto, s)] if told == 0 else []
             twice += [(frames, auto, s)] if told > 1 else []
-    check("timeline: a line is told to exactly one window at each of {} start times, fixed and auto windows".format(n),
+    check("timeline: a spoken line is told to exactly one window at each of {} start times, fixed and auto windows".format(n),
           not lost and not twice, "lost {} twice {}".format(lost[:5], twice[:5]) if lost or twice else "")
 
 
@@ -2081,6 +2141,7 @@ if __name__ == "__main__":
     test_schedule_parsing()
     test_memory_planning()
     test_memory_timing()
+    test_silent_lines()
     test_no_lost_lines()
     test_split_line()
     test_place_lines()
