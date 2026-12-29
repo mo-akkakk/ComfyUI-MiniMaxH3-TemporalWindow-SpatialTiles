@@ -40,6 +40,13 @@ Nothing inside the model is patched: every window and tile is an ordinary native
 <details>
 <summary><h2>What's new</h2></summary>
 
+**1.16.2**
+- **Long Generation, Long Generation OLD and V2V skip windows that are completely frozen** (Extend Video, Video Regenerate/Extend), so extending a clip is faster. Example: a 15 s video whose first 10.6 s are kept makes 1 window instead of 5. The V2V OLD node is unchanged.
+- The kept part needs its sound connected too. Without it, H3 makes new sound for that part, so its windows still run.
+- **Extend Video:** `vae` is optional when you use `clip_latent`. It is only needed when you connect a video.
+- `audio_fade_frames` (off by default) no longer changes the kept sound inside skipped windows.
+- The Long Generation prompting guide is rewritten. See [Writing the prompt](#writing-the-prompt).
+
 **1.16.1**
 - Example workflows: in the two De-Smear workflows, the De-Smear and De-Rope passes now take the model from before the Long Generation node, with the LoRAs. Before, they went through Long Generation too. In your own copy, connect the LoRAs before Long Generation, and connect the guiders and schedules of those two groups to the last LoRA. The node itself is the same as in 1.16.0.
 
@@ -354,7 +361,7 @@ UNETLoader -> (shift / LoRA / low-VRAM patches) -> Minimax H3 Long Generation ->
 CLIPLoader ----------------------------------> (clip in ... clip out) -> MiniMax H3 Image to Video (or Reference to Video)
 ```
 
-Route the CLIP through the node — that is how it rewrites each window's prompt. Set the length on Image to Video (e.g. 481 frames = 20 s at 24 fps).
+Route the CLIP through the node — that is how it rewrites each window's prompt. Set the length on Image to Video (e.g. 294 frames = 12.25 s at 24 fps).
 
 Put LoRAs before the node, and load each one only once in the whole chain.
 
@@ -369,31 +376,53 @@ A prompt has two parts:
 
 **Scene** (Image to Video prompt):
 ```
-A cinematic medium shot of a young man with short dark hair, round glasses and a brown wool coat, walking along a quiet snowy city street at dusk, past small shops. Just ahead on his right is a small bakery with a warmly lit window full of cakes and a wooden door. Warm shop lights, light falling snow, handheld camera following him from the front. No text on signs.
+A cinematic medium shot of a young man with short dark hair, round glasses and a brown wool coat on a quiet snowy city street at dusk, past small shops. Just ahead on his right is a small bakery with a warmly lit window full of cakes and a wooden door. Warm shop lights, light falling snow, handheld camera in front of him. No text on signs.
 ```
 
 **Timeline** (`prompt_schedule`):
 ```
 0s: he walks slowly along the street toward the camera
-5s: he slows down and stops in front of the bakery window
-10s: he smiles and points at a cake behind the glass
-15s: he pushes open the bakery door and steps inside
+3s: he slows down and stops in front of the bakery window
+6s: he smiles and points at a cake behind the glass
+9s: he pushes open the bakery door and steps inside
 ```
 
 Each window then gets the scene plus its part of the timeline, re-timed so the window starts at 0 s — the way MiniMax's own templates write prompts:
 - **An action without speech** goes to every window it runs through, also for the carried frames, so each window knows what is in the shot and what is still happening.
-- **A line with speech** (`<d>`, quotes, or words like "says" or "whispers") goes only to the window it starts in, so it is not said a second time.
+- **A line with speech** (`<d>`, quotes, or words like "says" or "whispers") goes only to the window it starts in, so it is not said a second time. These words count anywhere, also in "the wind whispers" or "he says nothing": for a silent line write "the wind blows" or "nobody speaks".
 
-For example, with the default 124-frame windows and a 39-frame prefix, the window covering 7.1–12.2 s makes new frames from 8.7 s, and gets:
+For example, with the length set to 294 frames (12.25 s) and the default settings (`window_mode` Auto, `max_window_frames` 124, `carry_prefix_frames` 39), the timeline above makes four windows, one per line:
+
+| Window | New part it makes | Timeline it is told (its own time starts at 0 s) |
+|---|---|---|
+| 1 | 0–3 s | `[0s-3s] he walks slowly…` |
+| 2 | 3–5.9 s | `[0s-1.6s] he walks slowly…`, `[1.6s-4.5s] he slows down and stops…` |
+| 3 | 5.9–8.7 s | `[0s-1.6s] he slows down and stops…`, `[1.6s-4.5s] he smiles and points…` |
+| 4 | 8.7–12.25 s | `[0s-1.6s] he smiles and points…`, `[1.6s-5.2s] he pushes open the bakery door…` |
+
+The first 1.6 s of windows 2 to 4 are the 39 frames carried in from the window before. They are already finished; their line is only repeated so that H3 knows what is in the shot. So window 3 gets:
 ```
 <the scene>
 
 Timeline:
-[0s-2.9s] he slows down and stops in front of the bakery window
-[2.9s-5.2s] he smiles and points at a cake behind the glass
+[0s-1.6s] he slows down and stops in front of the bakery window
+[1.6s-4.5s] he smiles and points at a cake behind the glass
 
 One continuous shot, no cuts.
 ```
+**Keep each line short enough for one window.** A longer line is split, and its second window is only told that the same shot goes on, so the action can stall or start again. With 39 carried frames, use at least:
+
+| Longest line | `max_window_frames` |
+|---|---|
+| 3 s | 124 (default) |
+| 4 s | 158 |
+| 5 s | 175 |
+| 6 s | 192 |
+
+Longer windows need more VRAM. If they do not fit, write shorter lines.
+
+With `window_mode` on **Manual**, windows have a fixed length and do not follow your lines, so one window can hold the end of one action and the start of the next.
+
 A quick action written as a long line ("he opens the door" for 6 s) can happen twice: end its line when the action ends, and add a line for what comes after. A window with no line gets the scene alone and simply continues what the carried frames show. The console prints every window's prompt, so you can check what each one received.
 
 ### Prompting rules
@@ -422,7 +451,7 @@ A quick action written as a long line ("he opens the door" for 6 s) can happen t
 - **A picture of the place also pulls the camera to its angle.** If the camera later looks the other way, connect a picture of that side as well and name it in that line: `he looks back at the lamps, seen from the other side as in <Picture 3>`. A mirrored copy of the first picture can be enough.
 - For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
 
-**A complete example** (Reference to Video prompt box, `prompt_schedule` empty, 328 frames, Auto):
+**A complete example** (Reference to Video prompt box, `prompt_schedule` empty, 328 frames, Auto, `max_window_frames` 141 so that the last line stays in one window):
 ```
 <Picture 1> is the location: a narrow dark brick alley at dusk.
 One continuous first-person view of a frightened man standing in the alley from <Picture 1>, at eye level, always looking toward the street at its far end. Raw, dark, grainy handheld footage, cold blue light. The sound is close: his fast breathing, a low rumble, rattling metal.
@@ -612,6 +641,7 @@ Keys: Space plays, S splits, Delete removes the selected clip from its track, Ct
 - **Total:** ComfyUI lists 124-362 frames (15 s) as H3's trained range; the editor tells you when the timeline is longer.
 - **Gaps under 17 frames** between two clips get a warning: the model has very little room to join them.
 - **Prompt:** describe the whole video, with the times of the timeline.
+- **Faster with Long Generation or V2V:** windows that are completely frozen are skipped, but only when the kept part has its sound too. Connect the video's own audio, or ComfyUI's **Empty Audio** for silence, at least as long as the clip, with `audio_vae`. Without audio, H3 makes new sound there and those windows run.
 - **With Long Generation:** the kept parts stay frozen in every window. Write the prompt as a timeline, with the times of the editor. Lines that lie mostly in the kept opening are left out; a line that starts there but lies mostly in the part to make starts where that part does, so the times need not match exactly. Without a timeline every window is told the whole prompt, so a spoken line is repeated. A gap that fits in one window joins best.
 - Frozen parts go through the VAE once and come back very slightly softer, as with Extend Video.
 
@@ -644,6 +674,8 @@ Load Video --frames--> video,   --audio--> audio  (+ vae, audio_vae)
 - **Outputs:** `frozen_frames` (the clip's length) and `clip_start` (the frame where it starts). Your clip covers `clip_start` to `clip_start + frozen_frames - 1`; everything else is generated. With several clips, these are for the first one; the console lists every clip.
 - **Several clips:** connect another clip to `video_2` and a `video_3` slot appears, and so on (up to 9 clips). Each has its own `position_N` (start, end or custom) and `frame_idx_N` (shown with custom), and its sound goes in `audio_N`. All clips are frozen at their places and everything between them is generated — e.g. clip 1 at the start, `video_2` at the end and the model makes the bridge between them. Clips must not overlap (the node says which ones do); a gap of under 17 frames between two clips gets a warning, as the model has very little room to join them. `clip_latent` is for the first clip only.
 - **Audio:** connect the clip's audio and the audio_vae to keep its sound at the same position; without it, audio is generated for the whole video.
+- **Faster with Long Generation or V2V:** windows that are completely frozen are skipped, but only when the kept part has its sound too. Connect the video's own audio, or ComfyUI's **Empty Audio** for silence, at least as long as the clip, with `audio_vae`. Without audio, H3 makes new sound there and those windows run.
+- **`vae`:** the MiniMax H3 video VAE. Needed when a video is connected (`video`, `video_2`…); with only `clip_latent` you can leave it empty.
 - **`clip_latent` (optional, instead of `video`):** the clip as an H3 latent — e.g. a video you generated, saved with Save Latent and loaded with Load Latent. It is used as it is, with its audio, so it is not decoded and encoded again: the frozen part is exactly what H3 made. It must be the same size as the video you generate (a latent cannot be resized). A longer latent is cut in whole 17-frame blocks, keeping the seam side.
 - **With Long Generation:** works, with the clip at the `start`: window 1 starts from the clip, and timeline lines that lie mostly inside the clip are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip). A line that starts a little before the clip ends is moved to its end. Later windows only see the previous window's frames, not your clip, so they can drift from it; for a single extension, a plain sampler run is the safer choice.
 

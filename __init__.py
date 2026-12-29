@@ -130,7 +130,7 @@ def long_generation(model, clip, prompt_schedule, continuous_shot, window_frames
                              hard_cuts=hard_cuts, auto_windows=auto_windows, memory_frames=memory_frames,
                              voice_memory=voice_memory, memory_vae=vae, look_lock=look_lock,
                              keystone_strength=keystone_strength, late_join=late_join, window_setting=window_setting,
-                             auto_time=prompt_schedule if auto_time else None)
+                             auto_time=prompt_schedule if auto_time else None, skip_kept=True)
     return io.NodeOutput(apply(model, wrapper), recording_clip(clip, record_all=True) if clip is not None else None)
 
 
@@ -540,7 +540,7 @@ class MiniMaxH3V2V(io.ComfyNode):
                                  min_final_window_frames if short_final_window else 0,
                                  tile_audio, color_match, tile_carry, plate if spatial_tiles else None, vae, plate_scale,
                                  tile_counts=(tiles_across, tiles_down) if spatial_tiles and tile_mode == "tile_count" else None,
-                                 carry_frames=carry, carry_mode=mode, skip_tail=skip_tail)
+                                 carry_frames=carry, carry_mode=mode, skip_tail=skip_tail, skip_kept=True)
         return io.NodeOutput(apply(model, wrapper), recording_clip(clip) if clip is not None else None)
 
 
@@ -603,7 +603,8 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
                         "the seam side is kept. frozen_frames and clip_start say exactly where it is. Works with any sampler.",
             inputs=[
                 io.Latent.Input("latent", tooltip="The MiniMax H3 latent from Image to Video, Reference to Video or Empty MiniMax H3 AV Latent."),
-                io.Vae.Input("vae", tooltip="The MiniMax H3 video VAE."),
+                io.Vae.Input("vae", optional=True, tooltip="The MiniMax H3 video VAE. Needed when a video is connected (video, video_2...), "
+                                                           "not for clip_latent."),
                 io.Image.Input("video", optional=True, tooltip="The clip to extend (its frames). Resized to the latent's size if needed. Or connect clip_latent instead."),
                 io.Audio.Input("audio", optional=True, tooltip="The clip's audio, frozen with it. Without it, audio is generated for the whole video."),
                 io.Vae.Input("audio_vae", optional=True, tooltip="The MiniMax H3 audio VAE, needed with audio."),
@@ -644,8 +645,11 @@ class MiniMaxH3ExtendVideo(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, latent, vae, video=None, audio=None, audio_vae=None, position=POSITIONS[0], frame_idx=0,
+    def execute(cls, latent, vae=None, video=None, audio=None, audio_vae=None, position=POSITIONS[0], frame_idx=0,
                 clip_latent=None, videos=None, audios=None, **more) -> io.NodeOutput:
+        if vae is None and (video is not None and clip_latent is None or any(v is not None for v in (videos or {}).values())):
+            raise ValueError("Minimax H3 Extend Video: connect vae (the MiniMax H3 video VAE) to use video; only "
+                             "clip_latent works without it.")
         clips = []
         if video is not None or clip_latent is not None:
             clips.append({"name": "the clip" if not videos else "clip 1", "video": video, "latent": clip_latent,

@@ -1024,7 +1024,8 @@ def test_extend(model):
     ok = torch.allclose(out[0][:, :, :tk].float(), v[:, :, :tk].float(), atol=1e-4)
     ok &= torch.allclose(out[1][..., :ticks].float(), a[..., :ticks].float(), atol=1e-4)
     ok &= not any("walks in" in t or "sits down" in t for t in texts)   # 0 s and 2 s: inside the 3.75 s clip
-    spans = [(hw.frames_for_tokens(t) / 24, hw.frames_for_tokens(t + n) / 24) for t, n in hw.plan_windows(v.shape[2], 56, 22)]
+    spans = [(hw.frames_for_tokens(t) / 24, hw.frames_for_tokens(t + n) / 24) for t, n in hw.plan_windows(v.shape[2], 56, 22)
+             if t + n > tk]                                              # windows inside the clip are skipped, with their prompts
     for x, b, e in (("looks out", 4.5, 6), ("waves", 6, 99)):       # silent: told to every window they run through
         ok &= [x in t for t in texts] == [min(e, w1) - max(b, w0) > hw.MIN_LINE for w0, w1 in spans]
     check("Extend Video + Long Generation: the clip is kept through the windows, timeline actions inside the clip "
@@ -2281,6 +2282,118 @@ def test_look_lock_sampling(model):
           bool(ok) and changed == len(windows) - 1)
 
 
+def test_extend_no_vae(model):
+    W, H, N = 256, 128, 175
+    pos, lat = h3.MiniMaxH3ImageToVideo.execute(FakeClip(), FakeVAE(), "p", W, H, N).result[:2]
+    v, a = lat["samples"].unbind()
+    clip_lat = {"samples": comfy.nested_tensor.NestedTensor((torch.randn_like(v[:, :, :22]), torch.randn_like(a[..., :hw.audio_ticks(73)])))}
+    frames = torch.rand(22, H, W, 3)
+    node, (S, E, C) = pack.MiniMaxH3ExtendVideo, pack.POSITIONS
+    one = node.execute(lat, FakeVAE(), position=S, clip_latent=clip_lat).result
+    two = node.execute(latent=lat, position=S, clip_latent=clip_lat).result
+    ok = one[1:] == two[1:] and all(torch.equal(x, y) for k in ("samples", "noise_mask")
+                                    for x, y in zip(one[0][k].unbind(), two[0][k].unbind()))
+    # a video next to clip_latent is not used, so it needs no vae either
+    three = node.execute(latent=lat, position=S, clip_latent=clip_lat, video=frames).result
+    ok &= torch.equal(three[0]["samples"].unbind()[0], one[0]["samples"].unbind()[0])
+    refused = 0
+    for kw in (dict(video=frames), dict(clip_latent=clip_lat, videos={"video_2": frames}, position_2=E)):
+        try:
+            node.execute(latent=lat, position=S, **kw)
+        except ValueError as e:
+            refused += "connect vae" in str(e)
+    info = node.INPUT_TYPES()
+    ok &= "vae" not in info["required"] and list(info["optional"])[0] == "vae"
+    check("Extend Video without vae: clip_latent gives the same latent as with it; a video is refused with the reason",
+          bool(ok) and refused == 2)
+
+
+def masked(lat, *gaps, sound=None):
+    """A latent with random content where only the gaps (first latent, end) are made; sound: other gaps for it."""
+    v, a = lat["samples"].unbind()
+    g = torch.Generator().manual_seed(7)
+    v, a = torch.randn(v.shape, generator=g), torch.randn(a.shape, generator=g)
+    mv, ma = torch.zeros_like(v[:, :1]), torch.zeros_like(a[:, :1])
+    for t0, t1 in gaps:
+        mv[:, :, t0:t1] = 1
+    for t0, t1 in gaps if sound is None else sound:
+        ma[..., hw.audio_ticks(hw.frames_for_tokens(t0)):hw.audio_ticks(hw.frames_for_tokens(t1))] = 1
+    if gaps and gaps[-1][1] == v.shape[2] and sound is None:
+        ma[..., hw.audio_ticks(hw.frames_for_tokens(gaps[-1][0])):] = 1
+    return {"samples": comfy.nested_tensor.NestedTensor((v, a)), "noise_mask": comfy.nested_tensor.NestedTensor((mv, ma))}
+
+
+def test_skip_kept(model):
+    """Windows that hold only kept frames are not sampled, and the rest comes out as when they were."""
+    W, H, N = 256, 128, 243                  # 72 latents
+    full = comfy.samplers.calculate_sigmas(model.get_model_object("model_sampling"), "simple", 3)
+    lines = "A room.\nTimeline:\n[0s-3s] He sits.\n[3s-6s] He stands up.\n[6s-10.1s] He leaves."
+    plate, ref = torch.rand(N, H, W, 3), torch.rand(1, H, W, 3)
+    end, start, middle = [(50, 72)], [(0, 12)], [(30, 42)]
+    prefix = dict(window_mode="Manual", window_frames=56, carry_prefix_frames=22)
+    tiles = dict(frames=56, tiles=True, tw=160, th=128, tov=64)
+
+    def go(make, gaps, skip, sigmas=full, sound=None, options=None):
+        log = []
+        m, c = make(GenClip(log))
+        wrapper_of(m).skip_kept = skip and wrapper_of(m).skip_kept
+        if options:
+            m.model_options.update(options)
+        if wrapper_of(m).schedule is None:
+            pos, lat = conditioning(c, plate, ref, W, H, N, guide=False)
+        else:
+            pos, lat = h3.MiniMaxH3ImageToVideo.execute(c, FakeVAE(), lines, W, H, N).result[:2]
+        lat = masked(lat, *gaps, sound=sound) if gaps is not None else lat
+        n0 = len(log)
+        out, pieces = sample_pieces(m, pos, lat, sigmas)
+        return [x.float().cpu() for x in out], len(pieces), len(log) - n0, lat
+
+    long2 = lambda **kw: lambda c: longgen_v2(model, c, vae=FakeVAE(), **kw)
+    old = lambda **kw: lambda c: pack.MiniMaxH3LongGeneration.execute(model, **dict(dict(
+        prompt_schedule="", continuous_shot=True, window_frames=56, short_final_window=False, min_final_window_frames=22,
+        carry_mode="prefix", carry_prefix_frames=22, overlap_frames=39, clip=c), **kw)).result
+    v2v = lambda **kw: lambda c: patch2(model, c, **kw)
+    cases = [("Auto, ending made", long2(max_window_frames=90), end), ("Manual, ending made", long2(**prefix), end),
+             ("opening made", long2(**prefix), start), ("gap in the middle", long2(**prefix), middle),
+             ("two gaps", long2(**prefix), [(0, 7), (55, 72)]),
+             ("carry_frames", long2(**dict(prefix, carry_mode="carry_frames", carry_prefix_frames=5, overlap_frames=22)), end),
+             ("skip_tail", long2(**dict(prefix, skip_tail=True)), end), ("look_lock", long2(**dict(prefix, look_lock=True)), end),
+             ("keystone", long2(**dict(prefix, keystone=True)), end),
+             ("keystone strong", long2(**dict(prefix, keystone=True, keystone_strength="strong")), end),
+             ("memory_frames", long2(max_window_frames=90, memory_frames=2, voice_memory=True), end),
+             ("Long Generation OLD", old(), end), ("V2V", v2v(frames=56), end),
+             ("V2V sync tiles", v2v(**tiles), middle), ("V2V own_tile", v2v(**dict(tiles, tile_carry="own_tile")), end),
+             ("V2V blended", v2v(**dict(tiles, tile_carry="blended", color_match=True)), end)]
+    bad = []
+    for name, make, gaps in cases:
+        (v0, a0), n0, e0, lat = go(make, gaps, False)
+        (v1, a1), n1, e1, _ = go(make, gaps, True)
+        v, a = lat["samples"].unbind()
+        mv, ma = (x.expand(y.shape) == 0 for x, y in zip(lat["noise_mask"].unbind(), (v, a)))
+        same = torch.allclose(v0, v1, atol=1e-3) and torch.allclose(a0, a1, atol=1e-3)
+        kept = torch.allclose(v1[mv], v[mv], atol=1e-5) and torch.allclose(a1[ma], a[ma], atol=1e-5)
+        if not (n1 < n0 and e1 <= e0 and same and kept):
+            bad.append("{}: pieces {} -> {}, prompts {} -> {}, same {}, kept {}".format(name, n0, n1, e0, e1, same, kept))
+    check("windows with only kept frames are skipped: no sampling, no prompt, same result, in Long Generation (new and OLD) "
+          "and V2V ({} setups)".format(len(cases)), not bad, "; ".join(bad))
+    bad = []
+    m_diff = {"denoise_mask_function": lambda sigma, mask, extra_options=None: mask}
+    for name, make, gaps, kw in (("no mask", long2(**prefix), None, {}), ("kept picture, new sound", long2(**prefix), end, {"sound": [(0, 72)]}),
+                                 ("sigmas that stop above 0", long2(**prefix), end, {"sigmas": full[:-1]}),
+                                 ("Differential Diffusion", long2(**prefix), end, {"options": m_diff}),
+                                 ("V2V OLD", lambda c: patch(model, c, frames=56), end, {})):
+        (v0, a0), n0, _, _ = go(make, gaps, False, **kw)
+        (v1, a1), n1, _, _ = go(make, gaps, True, **kw)
+        if n0 != n1 or not torch.equal(v0, v1) or not torch.equal(a0, a1):
+            bad.append("{}: pieces {} -> {}".format(name, n0, n1))
+    check("windows are not skipped without a mask, when the sound is new, with split sigmas, with Differential Diffusion and "
+          "in V2V OLD", not bad, "; ".join(bad))
+    (v1, a1), n, _, lat = go(long2(**prefix), [], True)
+    v, a = lat["samples"].unbind()
+    check("everything kept: nothing is sampled and the latent comes back", n == 0 and torch.allclose(v1, v, atol=1e-5)
+          and torch.allclose(a1, a, atol=1e-5))
+
+
 if __name__ == "__main__":
 
 
@@ -2327,6 +2440,7 @@ if __name__ == "__main__":
         test_keystone_strong(model)
         test_audio_fade(model)
         test_extend_latent(model)
+        test_extend_no_vae(model)
         test_hard_cuts(model)
         test_hard_cuts_refs(model)
         test_hard_cuts_first_last(model)
@@ -2337,6 +2451,7 @@ if __name__ == "__main__":
         test_extend_multi(model)
         test_look_lock_sampling(model)
         test_kept_footage(model)
+        test_skip_kept(model)
         test_timeline(model)
     print("\n{} failure(s)".format(len(FAILS)))
     sys.exit(1 if FAILS else 0)

@@ -917,7 +917,7 @@ class WindowsWrapper:
                  tile_counts=None, carry_frames=0, carry_mode="guide", skip_tail=False, keystone=False,
                  keystone_step=1, audio_fade_ticks=0, hard_cuts=False, auto_windows=False, memory_frames=0,
                  voice_memory=False, memory_vae=None, look_lock=False, keystone_strength="normal",
-                 late_join=False, window_setting="window_frames", auto_time=None):
+                 late_join=False, window_setting="window_frames", auto_time=None, skip_kept=False):
         self.schedule = schedule          # None = V2V node; a list (maybe empty) = Long Generation node
         self.image_policy = image_policy
         self.continuous = continuous
@@ -968,6 +968,9 @@ class WindowsWrapper:
         self.memory_vae = memory_vae      # decodes the stills for the text encoder; None = the DiT alone sees them
         # Long Generation: pull each window's colour and brightness back to its shot's first window (h3_look)
         self.look_lock = look_lock
+        # a window with nothing to make (all of it frozen by the noise mask, e.g. Extend Video) is not sampled.
+        # Off in the V2V OLD node
+        self.skip_kept = skip_kept
         self.warned = set()
 
     def time_lines(self, guider, start, end, windows):
@@ -1016,7 +1019,35 @@ class WindowsWrapper:
                     return split_timeline(src["text"])[1]
         return []
 
-    def generation_state(self, windows, conds, latent_t, frozen=0, shots=(), cut_at=(), gap_end=None):
+    def kept_windows(self, windows, cut_at, masks, vshape, ashape, sigmas, model_options, split_space):
+        """The first latent of every window with nothing to make: its noise mask is 0 everywhere (after the carried
+        frames, with prefix), picture and sound. The sampler would hand such a window back as it is."""
+        # sigmas that stop above 0 (split sampling) give kept frames back noisy, and a denoise_mask_function
+        # (Differential Diffusion) may open a mask of 0: those windows have to be sampled
+        if not self.skip_kept or masks is None or float(sigmas[-1]) != 0 or "denoise_mask_function" in (model_options or {}):
+            return set()
+        mask_v, mask_a = masks[0].expand(vshape), masks[1].expand(ashape)
+        skip = CLIP_TOKENS if self.skip_tail else 0
+        idle, good_t, good_a, done_t, done_a = set(), 0, 0, 0, 0
+        for wi, (t0, tn) in enumerate(windows):
+            last = wi == len(windows) - 1
+            a0 = 0 if t0 == 0 else min(audio_ticks(frames_for_tokens(t0)), ashape[-1])      # as in __call__
+            a1 = ashape[-1] if last else min(ashape[-1], a0 + audio_ticks(frames_for_tokens(tn)))
+            starts = [(t0, a0)]
+            if (self.carry_overlap and self.carry_mode == "prefix" and good_t > t0 and t0 not in cut_at
+                    and not self.audio_fade_ticks):
+                carry_t = tokens_for_frames(frames_for_tokens(good_t - t0))
+                starts.append((t0 + carry_t, max(a0, a0 + min(good_a - a0, audio_ticks(frames_for_tokens(carry_t))))))
+            keeps_sound = split_space and self.tile_audio == "keep_input"     # the input's sound is used in any case
+            for t, a in starts:
+                if not bool(mask_v[:, :, t:t0 + tn].any()) and (keeps_sound or not bool(mask_a[..., a:a1].any())):
+                    idle.add(t0)
+            done_t, done_a = max(done_t, t0 + tn), max(done_a, a1)
+            good_t = done_t - (0 if last else skip)
+            good_a = done_a if last else min(done_a, audio_ticks(frames_for_tokens(good_t)))
+        return idle
+
+    def generation_state(self, windows, conds, latent_t, frozen=0, shots=(), cut_at=(), gap_end=None, idle=()):
         """Long Generation node: each window's prompt is the scene plus a timeline in the window's own time
         (H3's native prompt format), and Image to Video's first/last images only in their own window."""
         sources = [c[TEXT_SOURCE] for lst in conds.values() for c in lst if c.get(TEXT_SOURCE) is not None]
@@ -1112,7 +1143,7 @@ class WindowsWrapper:
 
         for k, (t0, tn) in enumerate(windows):
             f0, f1 = frames_for_tokens(t0), frames_for_tokens(t0 + tn)
-            for src in sources[:1]:
+            for src in sources[:1] if t0 not in idle else []:
                 logging.info("MiniMax H3 Long Generation: window {} ({:.1f}-{:.1f} s) prompt:\n{}".format(
                     k + 1, f0 / FPS, f1 / FPS, compose(src["text"], f0, f1 - f0)))
         if self.auto_windows and sources:
@@ -1395,9 +1426,11 @@ class WindowsWrapper:
         out_v = torch.zeros(vshape, dtype=torch.float32)
         out_a = torch.zeros(ashape, dtype=torch.float32)
 
+        idle = self.kept_windows(windows, cut_at, masks, vshape, ashape, sigmas,
+                                 getattr(guider, "model_options", None), split_space)
         gen = memory = None
         if self.schedule is not None:
-            gen = self.generation_state(windows, base_conds, latent_t, kept, shots, cut_at, gap_end)
+            gen = self.generation_state(windows, base_conds, latent_t, kept, shots, cut_at, gap_end, idle)
             if gen is not None and not split_space:
                 memory = self.plan_memory(windows, base_conds, latent_t, gen["new_at"], shots, kept, gap_end)
         memory = memory or {}
@@ -1408,7 +1441,9 @@ class WindowsWrapper:
         # every piece. A window whose prompt includes memory (stills, voices) has to wait for the windows before it:
         # it is encoded right before it is sampled.
         text_cache = {}
-        pieces = [(t0, tn, yi, xi) for t0, tn in windows for yi, xi in tiles if t0 not in memory or not memory[t0].in_text]
+        # A window with nothing to make needs neither.
+        to_make = [(t0, tn) for t0, tn in windows if t0 not in idle]
+        pieces = [(t0, tn, yi, xi) for t0, tn in to_make for yi, xi in tiles if t0 not in memory or not memory[t0].in_text]
         has_source = any(c.get(TEXT_SOURCE) is not None for lst in base_conds.values() for c in lst)
         stages = []
         if self.plate is not None and split_space:
@@ -1431,13 +1466,15 @@ class WindowsWrapper:
                 if pbar is not None:
                     pbar.update_absolute(done_jobs, total_jobs)
         if not stages:
-            for t0, tn in windows:
+            for t0, tn in to_make:
                 for yi, xi in tiles:
                     piece_conds(base_conds, t0, t0 + tn, ys[yi] if split_space else None, xs[xi] if split_space else None,
                                 lat_h, lat_w, self.crop_images, None, self.warned, text_cache, self.plate, gen)
         has_video = any(b.get("kind") in ("video", "video_audio")
                         for lst in base_conds.values() for c in lst for b in (c.get("minimax_refs") or []))
-        if any(k[0] != "plate" for k in text_cache):
+        if not to_make:
+            note = ""
+        elif any(k[0] != "plate" for k in text_cache):
             note = ", per-piece prompts"
         elif has_video:
             note = " (CLIP not routed through the node: every window reads the full-shot prompt)"
@@ -1445,6 +1482,9 @@ class WindowsWrapper:
             note = " (no reference video: every window uses the same prompt, which is expected)"
         logging.info("MiniMax H3 windows: {} window(s) x {} tile(s), {} frames{}.".format(
             len(windows), len(tiles), frames_for_tokens(latent_t), note))
+        if idle:
+            logging.info("MiniMax H3 windows: {} of the {} windows hold only kept frames and are not sampled.".format(
+                len(idle), len(windows)))
         if self.plate is not None and split_space:
             logging.info("MiniMax H3 windows: {} tile plate crop(s) encoded from the full-resolution plate.".format(
                 sum(1 for k, v in text_cache.items() if k[0] == "plate" and v is not None)))
@@ -1504,12 +1544,13 @@ class WindowsWrapper:
                     if prefix_mode and carry is not None:
                         prefix = (carry["latent"], carry.get("audio_latent"), c_a0 - a0)
                         carry = None
-                    mem = memory.get(t0)
-                    if mem is not None:
-                        self.fill_memory(mem, out_v, out_a, still_pixels)
-                    guider.conds = piece_conds(base_conds, t0, t0 + tn, ys[yi] if split_space else None,
-                                               xs[xi] if split_space else None, lat_h, lat_w, self.crop_images,
-                                               carry, self.warned, text_cache, self.plate, gen, mem=mem)
+                    if t0 not in idle:
+                        mem = memory.get(t0)
+                        if mem is not None:
+                            self.fill_memory(mem, out_v, out_a, still_pixels)
+                        guider.conds = piece_conds(base_conds, t0, t0 + tn, ys[yi] if split_space else None,
+                                                   xs[xi] if split_space else None, lat_h, lat_w, self.crop_images,
+                                                   carry, self.warned, text_cache, self.plate, gen, mem=mem)
                     shapes = [torch.Size(vshape[:2] + (tn, y1 - y0, x1 - x0)), torch.Size(tuple(ashape[:-1]) + (a1 - a0,))]
                     if sync:
                         sync_conds.append(guider.conds)
@@ -1525,15 +1566,19 @@ class WindowsWrapper:
                             lat_v[vs], lat_a[..., a0:a1], masks[0].expand(vshape)[vs] if masks is not None else None,
                             masks[1].expand(ashape)[..., a0:a1] if masks is not None else None, *prefix,
                             guider.model_patcher.load_device, self.audio_fade_ticks)
-                    if self.keystone and prefix is not None and key_lat is not None and not split_space:
+                    show_key = self.keystone and prefix is not None and key_lat is not None and not split_space and t0 not in idle
+                    if show_key:
                         key = self.keystone_frames(key_lat, carry_t)
                         self.key_state = self.keystone_state(guider, p_lat, shapes, key)
                     try:
-                        res = executor(p_noise, p_lat, sampler, sigmas, p_mask, None, disable_pbar, seed, latent_shapes=shapes)
+                        if t0 in idle:
+                            res = p_lat      # nothing to make: what the sampler would give back
+                        else:
+                            res = executor(p_noise, p_lat, sampler, sigmas, p_mask, None, disable_pbar, seed, latent_shapes=shapes)
                     finally:
                         used = (self.key_state or {}).get("used", 0)
                         self.key_state = None
-                    if self.keystone and prefix is not None and key_lat is not None and not split_space:
+                    if show_key:
                         logging.info("MiniMax H3 Long Generation: keystone ({}) shown to window {} from "
                                      "step {} ({} model call(s)).".format(
                                          "window 1's first frame" if key.shape[2] == 1 else
@@ -1574,10 +1619,13 @@ class WindowsWrapper:
                             out_v[:, :, t0:t0 + carry_t].clone(), c_audio, c_a0 - a0, guider.model_patcher.load_device,
                             self.audio_fade_ticks)
                     boxes = [(ys[yi][0], ys[yi][1], xs[xi][0], xs[xi][1]) for yi, xi in tiles]
-                    win_v, win_a = self.sample_window_sync(
-                        executor, guider, sync_conds, sync_shapes, boxes, [tile_weight(ys, xs, yi, xi) for yi, xi in tiles],
-                        comfy.utils.pack_latents([noise_v[vs], noise_a[..., a0:a1]])[0],
-                        p_lat, p_mask, shapes, sampler, sigmas, disable_pbar, seed)
+                    if t0 in idle:
+                        win_v, win_a = (x.float().cpu() for x in comfy.utils.unpack_latents(p_lat, shapes)[:2])
+                    else:
+                        win_v, win_a = self.sample_window_sync(
+                            executor, guider, sync_conds, sync_shapes, boxes, [tile_weight(ys, xs, yi, xi) for yi, xi in tiles],
+                            comfy.utils.pack_latents([noise_v[vs], noise_a[..., a0:a1]])[0],
+                            p_lat, p_mask, shapes, sampler, sigmas, disable_pbar, seed)
                 else:
                     win_v /= weight
                 prev_tiles = cur_tiles
@@ -1619,9 +1667,13 @@ class WindowsWrapper:
                 last = wi == len(windows) - 1
                 good_t = done_t - (0 if last else skip)
                 good_a = done_a if last else min(done_a, audio_ticks(frames_for_tokens(good_t)))
-                logging.info("MiniMax H3 windows: window {}/{} done (frames {}-{}, {} frames carried in){}.".format(
-                    wi + 1, len(windows), frames_for_tokens(t0), frames_for_tokens(t0 + tn) - 1,
-                    frames_for_tokens(carry_t) if carry_t else 0, memory_note()))
+                if t0 in idle:
+                    logging.info("MiniMax H3 windows: window {}/{} skipped (frames {}-{} are all kept, nothing to make).".format(
+                        wi + 1, len(windows), frames_for_tokens(t0), frames_for_tokens(t0 + tn) - 1))
+                else:
+                    logging.info("MiniMax H3 windows: window {}/{} done (frames {}-{}, {} frames carried in){}.".format(
+                        wi + 1, len(windows), frames_for_tokens(t0), frames_for_tokens(t0 + tn) - 1,
+                        frames_for_tokens(carry_t) if carry_t else 0, memory_note()))
                 if callback is not None:
                     model = guider.model_patcher.model
                     model.latent_shapes = latent_shapes
