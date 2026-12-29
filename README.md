@@ -239,8 +239,7 @@ They use a few other node packs; ComfyUI Manager's **Install Missing Custom Node
 <details>
 <summary><h2>V2V Temporal Window &amp; Spatial Tiles node</h2></summary>
 
-<details>
-<summary><h3>Wiring</h3></summary>
+### Wiring
 
 ```
 UNETLoader -> (shift / LoRA / low-VRAM patches) -> Minimax H3 V2V Temporal Window & Spatial Tiles -> BasicGuider or KSampler
@@ -256,10 +255,7 @@ Everything else is the stock H3 workflow: Reference to Video (with your video as
 - **Stage 1:** full sigmas.
 - **Stage 2:** decode → upscale → VAE Encode → Concat AV Latent (with the stage-1 audio), or upscale the latent directly with [LBH-123-AI's MiniMax H3 latent upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler). Then use a second copy of the node, usually with `spatial_tiles` on, and sample with low sigmas (see Tips).
 
-</details>
-
-<details>
-<summary><h3>Settings</h3></summary>
+### Settings
 
 The settings below are the new node's, in the order it shows them. The OLD node has the same settings in its 1.4.0 order, plus `carry_overlap` and always the `carry_frames` method.
 
@@ -308,10 +304,7 @@ The settings below are the new node's, in the order it shows them. The OLD node 
 
 **Cost.** Before the first sampling step, the node encodes every window × tile once: first all plate pieces, then all prompts (the console shows the progress). With many tiles and windows this takes a while. Each tile's plate piece is encoded once with the VAE before sampling, and bigger plate pieces mean more reference tokens at every sampling step. At `plate_scale` 1.0, expect a run to take about 1.6× as long as without the plate (in testing: 1330 s vs 812 s); lower `plate_scale` to get most of that time back.
 
-</details>
-
-<details>
-<summary><h3>Tips</h3></summary>
+### Tips
 
 - **Prompts for tiles: write sentences that are true in any crop of the frame.** Every tile reads the same prompt, so a tile that only shows an empty passenger seat, told to "match the head movement of the man", adds a man. Say "every person in `<Video 1>`" instead of "the man", add explicit lines like "only the people visible in `<Video 1>` appear, nobody is added, empty seats stay empty" (at cfg 1 there is no negative prompt, so the "no" goes in the positive), and use H3's own reference names `<Video 1>` / `<Picture 1>` (counted from 1), not `<ref_video_0>`. Example (car on a green screen):
   > `<Video 1>` is the source footage. Keep its camera motion exactly, and keep every person in it exactly as they are: the same head movement and micro expressions, matched to the pixel. `<Picture 1>` is the final look of the shot. Outside the car windows the green screen is replaced by a cliff road matching `<Picture 1>`; the car is already moving along it, with no car shake. Inside the car everything stays as in `<Video 1>`: only the people visible in `<Video 1>` appear, nobody is added, and empty seats stay empty. Nobody talks, mouths stay still. Sound: ambient road noise, no speech.
@@ -325,10 +318,7 @@ The settings below are the new node's, in the order it shows them. The OLD node 
 - **Out of memory at window 2 (often on big cloud GPUs, e.g. "exceeds allowed memory" right after window 1).** From window 2 on, each window also holds the carried frames, so it is a bit bigger than window 1, and ComfyUI's built-in model compiler (the console shows `Comfy model compiler graph breaks`, part of dynamic VRAM) re-records for the new size. This is ComfyUI itself, not a torch compile node in the workflow. Fixes, in order: start ComfyUI with `--disable-comfy-compiler`; if it still fails, add `--disable-dynamic-vram`; then lower `carry_frames` (or `overlap_frames`) or `window_frames`. With the new node's `prefix` mode this does not happen: a prefix adds no tokens, so every window has the same size.
 - **Fine texture flickering ("micro-boiling") at high resolution** comes mostly from the model and sampler (few-step LoRAs especially), not from tiling. Generating at about 1 MP and refining in stage 2 at low denoise is the most stable route to high resolution.
 
-</details>
-
-<details>
-<summary><h3>How it works</h3></summary>
+### How it works
 
 The node registers an `OUTER_SAMPLE` wrapper on the model, so it works with any guider and sampler. For each window:
 
@@ -341,15 +331,10 @@ The node registers an `OUTER_SAMPLE` wrapper on the model, so it works with any 
 
 Windows start on H3's 17-frame VAE-clip boundaries, so every window and every carried overlap is a valid H3 length.
 
-</details>
-
-<details>
-<summary><h3>Limits</h3></summary>
+### Limits
 
 - Tiles are sampled independently and blended afterwards, so very flat areas (sky, walls) can show slight differences between tiles. A wider `tile_overlap` helps, and `color_match` can help with tone steps.
 - Everything outside the plate (new content your prompt adds) is invented separately per tile and window, so keep the prompt consistent and the overlaps generous.
-
-</details>
 
 </details>
 
@@ -358,8 +343,7 @@ Windows start on H3's 17-frame VAE-clip boundaries, so every window and every ca
 
 **Minimax H3 Long Generation (mo-akkakk)** makes long videos from text, a first frame, or first and last frames — no reference video needed. Like the V2V node, it samples overlapping windows one after another, and each window continues from the previous window's finished frames, so the picture stays sharp and the character stays the same. What it adds is a **timeline**: each window is told only its own part of the story, so the story moves on instead of restarting every window.
 
-<details>
-<summary><h3>Wiring</h3></summary>
+### Wiring
 
 ```
 UNETLoader -> (shift / LoRA / low-VRAM patches) -> Minimax H3 Long Generation -> BasicGuider or KSampler
@@ -368,10 +352,7 @@ CLIPLoader ----------------------------------> (clip in ... clip out) -> MiniMax
 
 Route the CLIP through the node — that is how it rewrites each window's prompt. Set the length on Image to Video (e.g. 481 frames = 20 s at 24 fps).
 
-</details>
-
-<details>
-<summary><h3>Writing the prompt</h3></summary>
+### Writing the prompt
 
 A prompt has two parts:
 
@@ -416,10 +397,7 @@ A quick action written as a long line ("he opens the door" for 6 s) can happen t
 - **One small action per line**, each continuing from the previous one. Give each action a few seconds. H3 sees the next action coming and may start it a little early — if it does, space the times further apart.
 - **Reference to Video works too:** put the tags in the scene (`<Picture 1> is the man, <Picture 2> is the bakery`), and use them in the timeline if you like. Pictures and reference audio are shown to every window. For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
 
-</details>
-
-<details>
-<summary><h3>Timeline in the prompt box (no prompt_schedule)</h3></summary>
+### Timeline in the prompt box (no prompt_schedule)
 
 You do not need `prompt_schedule` at all. Leave it empty and write the whole prompt — scene and timeline — in the Reference to Video (or Image to Video / first-last) prompt box, with every timed line as a `[start-end]` range. The node finds those lines, splits them across the windows and re-times them exactly as it does a schedule (each window gets the scene plus its own lines):
 ```
@@ -435,10 +413,7 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 - If both are filled in, `prompt_schedule` wins and the timed lines in the prompt box are ignored.
 - **Cover the whole length.** End the last line at the end of the video (or set the length to where your timeline ends): a stretch with no line has no instruction, and with dialogue in the shot the model tends to fill it with mumbled speech.
 
-</details>
-
-<details>
-<summary><h3>Automatic timing</h3></summary>
+### Automatic timing
 
 You can leave the times out. Write one action per line, under a `Timeline:` heading at the end of the prompt box, or in `prompt_schedule`:
 ```
@@ -456,10 +431,7 @@ the titan slowly kneels
 - It is an estimate: a quick action may get more time than it needs. Write the times yourself when they matter.
 - Not in the OLD node, which reads lines without times in `prompt_schedule` as one long action.
 
-</details>
-
-<details>
-<summary><h3>Auto windows</h3></summary>
+### Auto windows
 
 With **`window_mode`** on **Auto** (the default; `auto_windows` in the OLD node), the windows follow your timeline instead of a fixed length: each line gets a window of its own, as long as that line (plus the frames carried in). A short action gets a short window, and every action or sentence is made whole inside one window instead of being cut at a window join.
 - **`max_window_frames` is the longest window** (`window_frames` in the OLD node). A line longer than that is split into windows of that length plus a shorter one for the rest. Only the first of them is told the line; the others are told that the same shot goes on and nobody speaks. A window is also told the silent action in its carried frames, so it knows what is already in the shot. For a spoken line it is better not to split it: the console says which `max_window_frames` keeps it whole (if your VRAM allows it).
@@ -470,10 +442,7 @@ With **`window_mode`** on **Auto** (the default; `auto_windows` in the OLD node)
 - Works with `prompt_schedule` and with a timeline in the prompt box; with `hard_cuts`, inside each shot. The console lists the windows.
 - **With no timeline at all**, Auto makes windows of `max_window_frames`, like Manual.
 
-</details>
-
-<details>
-<summary><h3>Several shots (hard_cuts)</h3></summary>
+### Several shots (hard_cuts)
 
 By default Long Generation makes **one continuous shot**: every window continues from the end of the previous one. Turning `continuous_shot` off only removes the "One continuous shot, no cuts." line from the prompts — the windows still carry on from each other, so a "cut" in the timeline tends to become the next character walking into the previous shot.
 
@@ -493,10 +462,7 @@ For a video made of several shots, turn on **`hard_cuts`** and start each new sh
 - **Say what each shot must not do.** H3 still decides the framing inside a shot. If it opens on a wide shot or adds a person in the foreground, write it out in that shot's line: "The shot opens directly on a tight close-up of … only, his face and shoulders fill the frame for the whole shot, nobody else in the frame." In the scene paragraph, "no other people are visible at any time, there is never a wide shot and the camera never cuts away from the person" helps.
 - **Each shot can come out differently.** With one prompt for the whole scene, a shot you don't like means re-running all of them. For full control of every shot, one generation per shot, cut together in an editor, is still the most predictable way.
 
-</details>
-
-<details>
-<summary><h3>Memory</h3></summary>
+### Memory
 
 A window only sees its prompt, your reference pictures and the frames carried in from the window before. Anything the video invented earlier (a pair of glasses, what is on the table) is gone once it is out of the carried frames. A longer `carry_prefix_frames` is a slow way to keep it: those frames are part of every window, so there are more and longer windows. Memory gives a later window just what it needs.
 
@@ -515,10 +481,7 @@ A window only sees its prompt, your reference pictures and the frames carried in
 
 Both are made for **Reference to Video** (the ref2va model). The console lists what each window remembers.
 
-</details>
-
-<details>
-<summary><h3>Look lock</h3></summary>
+### Look lock
 
 Every window continues from frames the model made itself, so a small shift in colour or brightness is handed on and grows from window to window. **`look_lock`** measures that shift after each window, against the first window of the shot (the only one made before any drift), and takes it off before the next window starts.
 - **Best for one long shot with about the same framing**, from the third or fourth window on. It has nothing to do in a video with one window.
@@ -527,10 +490,7 @@ Every window continues from frames the model made itself, so a small shift in co
 - **Turn it off for a slow change of light you want**, such as a sunset: it cannot tell that from drift.
 - It corrects colour and brightness only, not sharpness, faces or sound. `keystone` works on the same drift from the other side (it changes what the model looks at), and the two can be used together. Works with both `carry_mode`s.
 
-</details>
-
-<details>
-<summary><h3>Settings</h3></summary>
+### Settings
 
 The **Long Generation OLD** node has the same settings in its old order, with an `auto_windows` switch in place of `window_mode`.
 
@@ -559,16 +519,11 @@ The **Long Generation OLD** node has the same settings in its old order, with an
 
 There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 
-</details>
-
-<details>
-<summary><h3>Limits</h3></summary>
+### Limits
 
 - When the action changes a lot, or needs a place that is not in the shot yet, H3 may still cut to a new camera angle. Describing every place in the scene and keeping actions small and continuous helps most.
 - At each window join, motion can hesitate for a frame or two where the new window takes over. With `prefix`, if the motion changes character right after the frozen frames, try a longer `carry_prefix_frames` (39 → 56).
 - ComfyUI's native **MiniMax H3 Context Windows** node is an alternative: it blends all windows at every step, which avoids hand-off moments but in our side-by-side test gave a noticeably softer picture and a character whose look slowly changed.
-
-</details>
 
 </details>
 
