@@ -27,7 +27,7 @@ Nothing inside the model is patched: every window and tile is an ordinary native
 <summary><h2>Nodes in this pack</h2></summary>
 
 - **Minimax H3 V2V Temporal Window & Spatial Tiles**: long and high-resolution video-to-video, in windows and tiles. See [V2V Temporal Window & Spatial Tiles node](#v2v-temporal-window--spatial-tiles-node).
-- **Minimax H3 Long Generation**: long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video).
+- **Minimax H3 Long Generation**: long videos from text, a first frame or reference pictures, with a prompt timeline so the story moves forward. It can also follow a reference video. See [Long Generation node](#long-generation-node-text--image-to-video).
 - **Minimax H3 Video Regenerate/Extend**: cut videos on a timeline and regenerate only the parts you choose. See [Video Regenerate/Extend node](#video-regenerateextend-node).
 - **Minimax H3 Extend Video**: extend an existing clip after it, before it or both, the clip kept as it is. See [Extend Video node](#extend-video-node).
 - **Minimax H3 Reference to Video HiRes**: the native Reference to Video with full-size reference videos above 1 MP. See [Reference to Video HiRes node](#reference-to-video-hires-node).
@@ -255,6 +255,10 @@ Everything else is the stock H3 workflow: Reference to Video (with your video as
 - **Stage 1:** full sigmas.
 - **Stage 2:** decode → upscale → VAE Encode → Concat AV Latent (with the stage-1 audio), or upscale the latent directly with [LBH-123-AI's MiniMax H3 latent upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler). Then use a second copy of the node, usually with `spatial_tiles` on, and sample with low sigmas (see Tips).
 
+### Writing the prompt
+
+**This node has no timeline: every window reads the whole prompt and is given every reference picture.** So write only what is true for the whole video: what `<Video 1>` is, what to take from it, and how things look. Let the video do the timing. If something must appear only later in the shot, or sounds and speech need their own time, use [Long Generation](#following-a-reference-video) with the same reference video instead.
+
 ### Settings
 
 The settings below are the new node's, in the order it shows them. The OLD node has the same settings in its 1.4.0 order, plus `carry_overlap` and always the `carry_frames` method.
@@ -341,7 +345,7 @@ Windows start on H3's 17-frame VAE-clip boundaries, so every window and every ca
 <details>
 <summary><h2>Long Generation node (text / image to video)</h2></summary>
 
-**Minimax H3 Long Generation (mo-akkakk)** makes long videos from text, a first frame, or first and last frames — no reference video needed. Like the V2V node, it samples overlapping windows one after another, and each window continues from the previous window's finished frames, so the picture stays sharp and the character stays the same. What it adds is a **timeline**: each window is told only its own part of the story, so the story moves on instead of restarting every window.
+**Minimax H3 Long Generation (mo-akkakk)** makes long videos from text, a first frame, first and last frames, or reference pictures. It needs no reference video, but it can [follow one](#following-a-reference-video). Like the V2V node, it samples overlapping windows one after another, and each window continues from the previous window's finished frames, so the picture stays sharp and the character stays the same. What it adds is a **timeline**: each window is told only its own part of the story, so the story moves on instead of restarting every window.
 
 ### Wiring
 
@@ -351,6 +355,8 @@ CLIPLoader ----------------------------------> (clip in ... clip out) -> MiniMax
 ```
 
 Route the CLIP through the node — that is how it rewrites each window's prompt. Set the length on Image to Video (e.g. 481 frames = 20 s at 24 fps).
+
+Put LoRAs before the node, and load each one only once in the whole chain.
 
 ### Writing the prompt
 
@@ -390,12 +396,66 @@ One continuous shot, no cuts.
 ```
 A quick action written as a long line ("he opens the door" for 6 s) can happen twice: end its line when the action ends, and add a line for what comes after. A window with no line gets the scene alone and simply continues what the carried frames show. The console prints every window's prompt, so you can check what each one received.
 
-**Rules of thumb:**
-- **The scene says *where* everything is; the timeline says *when* things happen.** Put every place and object the story needs into the scene (the bakery, the door…). If an action needs something that is not in the shot yet, H3 tends to cut to it.
-- **Describe the character the same way throughout** — the scene does that for you, so keep identity details out of the timeline.
-- **Dialogue:** one short sentence per line, with a line after it for what he does while silent (`9s: he keeps walking silently`). A spoken line is given to one window only — the one that starts it — so keep each sentence shorter than a window's new frames (the window length minus the prefix: 85 frames = 3.5 s with the defaults), or use longer windows.
-- **One small action per line**, each continuing from the previous one. Give each action a few seconds. H3 sees the next action coming and may start it a little early — if it does, space the times further apart.
-- **Reference to Video works too:** put the tags in the scene (`<Picture 1> is the man, <Picture 2> is the bakery`), and use them in the timeline if you like. Pictures and reference audio are shown to every window. For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
+### Prompting rules
+
+**What goes where**
+- **The scene is told to every window, so it must be true from the first frame to the last.** Put the look, the light, the place, the sound and anyone who is there the whole time in it. Do not put actions, camera moves or "the first frame" in it: every window would start them again.
+- **Someone or something that appears later belongs only in the timeline**, from the line where it appears. If the scene describes the monster, the first window already draws it. Name its reference picture in that line too: `the creature from <Picture 2> steps into the light`.
+- **A place or object that is there all along belongs in the scene**, even if it is only used later (the bakery, the door). If an action needs something the scene never mentions, H3 tends to cut to it.
+- **Before it appears, describe what is there** ("the street ahead is empty"), and do not mention what is still to come.
+- **Only name what may be seen.** "Filmed on a phone" or "his trembling hands" can put a phone or hands in the picture. Write what it looks like instead: "shaky, grainy, low-quality night footage".
+
+**Writing the lines**
+- **One action per line, in the order they happen.** Avoid "he runs, then turns round" in one line: with Auto, the next window is told the previous silent line again for its carried frames, and an action in it can be done a second time after the join. Give the turn its own line, starting at the turn.
+- **Write what is new, and say where things are now.** After "the foot slams down", the next line is "the foot is already on the ground; the titan slowly kneels", not the landing again.
+- **Say how often:** "turns round once", "never backs away".
+- **Keep an action that must not be interrupted in one line, and in one window.** For a turn that reveals a monster which then attacks, write one line, and set `max_window_frames` high enough to hold it: its length in frames plus the carried frames. The console lists the windows.
+- **Quick camera turns can start 0.5 to 0.8 s late** when they come right after a window join. Allow for it in the timing.
+- **Keep some of the place in the frame at a join.** After a close-up that hides it, H3 may go back to the view in your location picture.
+- **Give each action a few seconds.** H3 sees the next action coming and may start it a little early. If it does, space the times further apart.
+- **Dialogue:** one short sentence per line, with a line after it for what he does while silent (`9s: he keeps walking silently`). A spoken line is given to one window only, the one that starts it, so keep each sentence shorter than a window's new frames (the window length minus the prefix: 85 frames = 3.5 s with the defaults), or use longer windows.
+- **Cover the whole length**, so no part of the video is left without a line.
+
+**Reference pictures (Reference to Video)**
+- **Say what each picture is:** `<Picture 1> is the alley, <Picture 2> is the monster, shown in a character sheet`. If it must stay out of the first windows, leave its picture out of the scene and introduce it in its own line.
+- **Every window is given every picture** (except with `hard_cuts`), but each window is only told its own lines. In our renders a monster whose sheet was connected from the start stayed out until its line.
+- **A picture of the place also pulls the camera to its angle.** If the camera later looks the other way, connect a picture of that side as well and name it in that line: `he looks back at the lamps, seen from the other side as in <Picture 3>`. A mirrored copy of the first picture can be enough.
+- For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
+
+**A complete example** (Reference to Video prompt box, `prompt_schedule` empty, 328 frames, Auto):
+```
+<Picture 1> is the location: a narrow dark brick alley at dusk.
+One continuous first-person view of a frightened man standing in the alley from <Picture 1>, at eye level, always looking toward the street at its far end. Raw, dark, grainy handheld footage, cold blue light. The sound is close: his fast breathing, a low rumble, rattling metal.
+
+Timeline:
+[0s-3.1s] The street at the end of the alley is empty. A distant deep boom; the ground jolts once and dust drifts down.
+[3.1s-5.2s] The street is still empty. A louder boom shakes the view and small debris jumps on the ground.
+[5.2s-7.3s] A colossal foot of the monster from <Picture 2>, a character sheet, comes down onto the street and lands once. Dust rolls toward the view.
+[7.3s-9.5s] The foot is already on the ground. Behind it the monster's enormous body lowers slowly, and loose bricks fall from the roofs.
+[9.5s-13.7s] The monster's face comes down into the opening at the end of the alley and moves slowly closer until it fills the space between the walls. The man's breathing stops.
+```
+
+### Following a reference video
+
+With Reference to Video you can connect a reference video too, such as a rough 3D animation of the shot (a previs). Each window is then given its own part of the video plus its own lines, so the video sets the camera and the timing, and the timeline says what things are and what can be heard.
+- **Say what the video is for:** `<Video 1> is a rough grey 3D animation of the whole shot. Follow its camera, timing and movement exactly, but never its look: every smooth grey shape becomes a real photographed thing.`
+- **Make the lines match the video**, with a line for each beat at the time it happens there.
+- **Use this node, not V2V, when the shot tells a story.** The V2V node has no timeline: every window reads the whole prompt, so a monster that appears at 10 s can show up in the first window.
+- H3 follows the movement closely but not to the frame, and quick turns can come a little late.
+
+### When something goes wrong
+
+The console prints the prompt of every window. Look there first: what a window did wrong is usually in what it was told.
+
+| What you see | What to change |
+|---|---|
+| Something shows up too early | Take it out of the scene text; describe it only in the line where it appears. |
+| An action or turn happens twice | It is in a line that runs into a window join, or in a line with two actions. Give it its own line, or raise `max_window_frames` so the whole line fits in one window. |
+| The view jumps back to the opening | Take camera moves and "the first frame" out of the scene, keep some of the place in the frame, and say where the camera is now. |
+| Looking the other way shows the same view again | Connect a picture of the other side and name it in that line. |
+| H3 cuts to something else | Put the place or object in the scene, and make the action smaller. |
+| Mumbled speech, or an improvised moment | A part of the video has no line. Add one for what happens there. |
+| Only the ending is wrong | Keep the good part with [Extend Video](#extend-video-node) or [Video Regenerate/Extend](#video-regenerateextend-node) and make only the rest again. |
 
 ### Timeline in the prompt box (no prompt_schedule)
 
@@ -517,7 +577,7 @@ The **Long Generation OLD** node has the same settings in its old order, with an
 | `look_lock` | Off by default. Pulls each later window's colour and brightness back to the first window of its shot, against slow drift. Best for one long shot. See [Look lock](#look-lock). |
 | `audio_fade_frames` | `0` = off; `carry_mode` = prefix. The last frames of the carried audio are partly regenerated, more toward the join, so the sound hands over smoothly. `7` (about 0.3 s) if you hear a pop or jump at window joins. |
 
-There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
+There are no tiles in this node: without a reference video to follow, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 
 ### Limits
 
