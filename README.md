@@ -19,9 +19,26 @@ Long and high-resolution video-to-video for the **open-weights MiniMax H3** in n
 
 Both work in stage 1 (full denoise) and stage 2 (low-denoise refine).
 
-The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference to Video with full-size reference videos above 1 MP, see [Reference to Video HiRes node](#reference-to-video-hires-node)), **Minimax H3 Multi Guide** (many guide frames in one node, see [Multi Guide node](#multi-guide-node)), **Minimax H3 V2V Temporal Window & Spatial Tiles OLD** (the 1.4.0 V2V node, kept for saved workflows), **Minimax H3 Long Generation OLD** (the Long Generation node up to 1.15.2, kept for saved workflows), **Minimax H3 Extend Video** (extend an existing clip after it, before it or both, the clip kept as it is, see [Extend Video node](#extend-video-node)), **Minimax H3 Video Regenerate/Extend** (cut videos on a timeline and regenerate only the parts you choose, see [Video Regenerate/Extend node](#video-regenerateextend-node)), and **Minimax H3 Long Generation**, for long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video). Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
+Nothing inside the model is patched: every window and tile is an ordinary native H3 run. With one window and no tiles, the output is bit-identical to the plain native workflow.
 
-## What's new
+**Click a headline to open it.**
+
+<details>
+<summary><h2>Nodes in this pack</h2></summary>
+
+- **Minimax H3 V2V Temporal Window & Spatial Tiles**: long and high-resolution video-to-video, in windows and tiles. See [V2V Temporal Window & Spatial Tiles node](#v2v-temporal-window--spatial-tiles-node).
+- **Minimax H3 Long Generation**: long text-to-video and image-to-video without a reference video, with a prompt timeline so the story moves forward. See [Long Generation node](#long-generation-node-text--image-to-video).
+- **Minimax H3 Video Regenerate/Extend**: cut videos on a timeline and regenerate only the parts you choose. See [Video Regenerate/Extend node](#video-regenerateextend-node).
+- **Minimax H3 Extend Video**: extend an existing clip after it, before it or both, the clip kept as it is. See [Extend Video node](#extend-video-node).
+- **Minimax H3 Reference to Video HiRes**: the native Reference to Video with full-size reference videos above 1 MP. See [Reference to Video HiRes node](#reference-to-video-hires-node).
+- **Minimax H3 Multi Guide**: many guide frames in one node. See [Multi Guide node](#multi-guide-node).
+- **Minimax H3 V2V Temporal Window & Spatial Tiles OLD**: the 1.4.0 V2V node, kept for saved workflows.
+- **Minimax H3 Long Generation OLD**: the Long Generation node up to 1.15.2, kept for saved workflows.
+
+</details>
+
+<details>
+<summary><h2>What's new</h2></summary>
 
 **1.16.1**
 - Example workflows: in the two De-Smear workflows, the De-Smear and De-Rope passes now take the model from before the Long Generation node, with the LoRAs. Before, they went through Long Generation too. In your own copy, connect the LoRAs before Long Generation, and connect the guiders and schedules of those two groups to the last LoRA. The node itself is the same as in 1.16.0.
@@ -183,7 +200,10 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 </details>
 
-## Install
+</details>
+
+<details>
+<summary><h2>Install</h2></summary>
 
 **ComfyUI Manager / Registry:** search for *Minimax H3 V2V Temporal Window & Spatial Tiles* (published as `comfyui-minimax-h3-temporal-window-spatial-tiles`; before 1.0.9 it was called *Minimax H3 Temporal Window & Spatial Tiles*).
 
@@ -194,7 +214,10 @@ git clone https://github.com/mo-akkakk/ComfyUI-MiniMaxH3-TemporalWindow-SpatialT
 ```
 Restart ComfyUI. It needs ComfyUI with native MiniMax H3 support (v0.35.0 or newer) and has no extra dependencies.
 
-## Example workflows
+</details>
+
+<details>
+<summary><h2>Example workflows</h2></summary>
 
 In the `example_workflows` folder (also listed in ComfyUI under **Workflow → Browse Templates**, in this pack's section):
 
@@ -211,7 +234,13 @@ In the `example_workflows` folder (also listed in ComfyUI under **Workflow → B
 
 They use a few other node packs; ComfyUI Manager's **Install Missing Custom Nodes** finds them: KJNodes, Video Helper Suite, rgthree, Easy Use, RES4LYF, Nuke Nodes, MTB (comfy-mtb), MaskVidExperiments, ComfyUI-Open-H3-Regenerate, Comfyui_DualVideoCompare, Comfyui-MMH3-UltimateUpscale, ReservedVRAM and fearnworks nodes. The two De-Smear workflows also use ComfyMath, [Minimax-H3-Temporal-Latent-Upscaler](https://github.com/HyRo34/Minimax-H3-Temporal-Latent-Upscaler) (De-Smear) and [ComfyUI-MAINodes](https://github.com/matlowai/ComfyUI-MAINodes) (De-Rope); if the Manager does not find the last two, install them from these links. The De-Smear model comes from [BobMcoy/MinimaxH3_Temporal_Upscaler4x](https://huggingface.co/BobMcoy/MinimaxH3_Temporal_Upscaler4x/tree/main) and goes in `ComfyUI/models/h3_temporal_models`. The latent upscaler model comes from [LBH-123-AI/Minimax_h3_latent_Upscaler](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler) (a note in the workflow links it).
 
-## Wiring
+</details>
+
+<details>
+<summary><h2>V2V Temporal Window &amp; Spatial Tiles node</h2></summary>
+
+<details>
+<summary><h3>Wiring</h3></summary>
 
 ```
 UNETLoader -> (shift / LoRA / low-VRAM patches) -> Minimax H3 V2V Temporal Window & Spatial Tiles -> BasicGuider or KSampler
@@ -227,11 +256,14 @@ Everything else is the stock H3 workflow: Reference to Video (with your video as
 - **Stage 1:** full sigmas.
 - **Stage 2:** decode → upscale → VAE Encode → Concat AV Latent (with the stage-1 audio), or upscale the latent directly with [LBH-123-AI's MiniMax H3 latent upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler). Then use a second copy of the node, usually with `spatial_tiles` on, and sample with low sigmas (see Tips).
 
-## Settings
+</details>
+
+<details>
+<summary><h3>Settings</h3></summary>
 
 The settings below are the new node's, in the order it shows them. The OLD node has the same settings in its 1.4.0 order, plus `carry_overlap` and always the `carry_frames` method.
 
-### Temporal windows
+#### Temporal windows
 
 | Setting | What it does |
 |---|---|
@@ -243,7 +275,7 @@ The settings below are the new node's, in the order it shows them. The OLD node 
 | `carry_prefix_frames` | `prefix`: how many frozen frames start each window after the first (5, 22, 39…); must be less than `window_frames`. 22 is a good default; more gives the next window more motion to continue from. `carry_frames`: how many of the overlap frames guide the next window (at or above `overlap_frames` = the whole overlap). |
 | `overlap_frames` | Only with `carry_mode` = `carry_frames`: frames shared by neighbouring windows (5, 22, 39…), regenerated and crossfaded. |
 
-### Spatial tiles
+#### Spatial tiles
 
 | Setting | What it does |
 |---|---|
@@ -259,7 +291,7 @@ The settings below are the new node's, in the order it shows them. The OLD node 
 | `color_match` | Off by default. Removes a small colour/brightness step between a tile and its neighbours, and between a window and the previous one. Try it only if you see a tone step at seams. |
 | `skip_tail` | Off by default. Drops the last 17 frames of each window (not the last window) before the next one carries on: H3's final frames are slightly softer and its motion winds down there. The next window starts 17 frames earlier and makes them again. About 10% more time on long videos. |
 
-### The plate input (optional)
+#### The plate input (optional)
 
 | Input / setting | What it does |
 |---|---|
@@ -276,7 +308,10 @@ The settings below are the new node's, in the order it shows them. The OLD node 
 
 **Cost.** Before the first sampling step, the node encodes every window × tile once: first all plate pieces, then all prompts (the console shows the progress). With many tiles and windows this takes a while. Each tile's plate piece is encoded once with the VAE before sampling, and bigger plate pieces mean more reference tokens at every sampling step. At `plate_scale` 1.0, expect a run to take about 1.6× as long as without the plate (in testing: 1330 s vs 812 s); lower `plate_scale` to get most of that time back.
 
-## Tips
+</details>
+
+<details>
+<summary><h3>Tips</h3></summary>
 
 - **Prompts for tiles: write sentences that are true in any crop of the frame.** Every tile reads the same prompt, so a tile that only shows an empty passenger seat, told to "match the head movement of the man", adds a man. Say "every person in `<Video 1>`" instead of "the man", add explicit lines like "only the people visible in `<Video 1>` appear, nobody is added, empty seats stay empty" (at cfg 1 there is no negative prompt, so the "no" goes in the positive), and use H3's own reference names `<Video 1>` / `<Picture 1>` (counted from 1), not `<ref_video_0>`. Example (car on a green screen):
   > `<Video 1>` is the source footage. Keep its camera motion exactly, and keep every person in it exactly as they are: the same head movement and micro expressions, matched to the pixel. `<Picture 1>` is the final look of the shot. Outside the car windows the green screen is replaced by a cliff road matching `<Picture 1>`; the car is already moving along it, with no car shake. Inside the car everything stays as in `<Video 1>`: only the people visible in `<Video 1>` appear, nobody is added, and empty seats stay empty. Nobody talks, mouths stay still. Sound: ambient road noise, no speech.
@@ -290,110 +325,41 @@ The settings below are the new node's, in the order it shows them. The OLD node 
 - **Out of memory at window 2 (often on big cloud GPUs, e.g. "exceeds allowed memory" right after window 1).** From window 2 on, each window also holds the carried frames, so it is a bit bigger than window 1, and ComfyUI's built-in model compiler (the console shows `Comfy model compiler graph breaks`, part of dynamic VRAM) re-records for the new size. This is ComfyUI itself, not a torch compile node in the workflow. Fixes, in order: start ComfyUI with `--disable-comfy-compiler`; if it still fails, add `--disable-dynamic-vram`; then lower `carry_frames` (or `overlap_frames`) or `window_frames`. With the new node's `prefix` mode this does not happen: a prefix adds no tokens, so every window has the same size.
 - **Fine texture flickering ("micro-boiling") at high resolution** comes mostly from the model and sampler (few-step LoRAs especially), not from tiling. Generating at about 1 MP and refining in stage 2 at low denoise is the most stable route to high resolution.
 
-## Multi Guide node
+</details>
 
-**Minimax H3 Multi Guide (mo-akkakk)** does what ComfyUI's **Add Guide for MiniMax H3** does, for many guides in one node.
+<details>
+<summary><h3>How it works</h3></summary>
 
-- Wire `positive`, `latent`, `vae` and `audio_vae` like Add Guide (positive and latent from Reference to Video or Image to Video), and its `positive` output on to the sampler (or the next node). `vae` is needed for image guides, `audio_vae` for audio guides.
-- Connect an image to `guide_0`: a `guide_1` slot appears, and so on (up to 16). Each connected guide shows its own `frame_idx`.
-- `frame_idx` = the frame to anchor that guide at. Negative counts from the end: `-1` = the last frame.
-- A guide can also be a clip (an image batch): it is anchored as a clip of 5, 22, 39... (17k+5) frames starting at `frame_idx`, cropped down to that length, exactly like Add Guide. That is how a whole source video can be one guide, with edited single frames as further guides.
-- Each guide is anchored exactly as the native Add Guide would anchor it, in slot order, so the result is the same as chaining one Add Guide per image. An error names the guide slot it is about.
-- If you disconnect a guide or an audio in the middle, the ones below move up one slot and their frame indexes move with them.
-- **Audio guides:** connect a soundtrack to `audio_0` and an `audio_1` slot appears, each with its own `audio_frame_idx` (where that audio starts; cropped to the video's remaining duration, like Add Guide). An audio at the same frame as an image guide joins it as one guide, exactly like Add Guide with both an image and an audio connected; an audio at any other frame is an audio-only guide.
-- Works with the V2V and Long Generation nodes: each window gets the guides that fall inside it.
+The node registers an `OUTER_SAMPLE` wrapper on the model, so it works with any guider and sampler. For each window:
 
-### until_step: release a guide after N steps
+1. It slices the noise and latent to the window, and the audio to the matching span on H3's 40 Hz audio grid.
+2. It re-times the native conditioning to the window: reference-video latents are sliced, guide frames are moved to window time (a guide clip crossing the window edge keeps its 17-frame chunks inside the window).
+3. It continues from the previous window: with `prefix`, the previous window's last frames (and audio) are written into the start of this window's latent with a denoise mask of 0, so H3 treats them as clean, finished frames and keeps them; with `carry_frames`, they are appended as a guide clip and the window regenerates its overlap.
+4. It swaps in the per-window prompt encoding.
+5. With tiles, it runs each tile on its own crop of everything above — noise, latent, plate, guides and prompt — and feather-blends the tiles.
+6. It writes the window into the output (with `carry_frames`, the regenerated overlap is crossfaded; with `prefix`, the frozen frames are already identical).
 
-Each connected guide also shows an `until_step` (and each audio an `audio_until_step`): for how many sampling steps the guide is used.
+Windows start on H3's 17-frame VAE-clip boundaries, so every window and every carried overlap is a valid H3 length.
 
-- **-1** (default): every step, exactly like Add Guide.
-- **0**: no step: the guide is switched off. Handy to test a run without it, without unplugging the image and losing its slot and `frame_idx`. No model connection needed.
-- **N**: the guide is used for the first N sampling steps only, then left out. The early steps decide the composition (pose, layout, framing); the later steps decide the details (texture, lighting, grain). So the guide sets the frame up and the details are free to blend with the rest of the shot. Count it in your own steps: with an 8-step LoRA, `until_step` 3 holds the guide for steps 1–3; with a 20-step run you would pick a higher number for the same effect.
-- An image and an audio at the same frame are one guide, but each keeps its own `until_step`: for example the picture can be released after step 3 while its sound stays for the whole run.
-- **N needs the model routed through this node** (`model` in → `model` out, on to the sampler or the next model node). The order does not matter: before or after the V2V / Long Generation node gives the same result. If a guide has an `until_step` and the model is not connected, the node stops with a clear message instead of ignoring it.
-- With windows, every window runs its own full schedule, so `until_step` counts within each window. With tiles (including `sync`), every tile follows the same rule.
-- Only guides from this node are released. A V2V window carry is never released.
+</details>
 
-## Reference to Video HiRes node
+<details>
+<summary><h3>Limits</h3></summary>
 
-**Minimax H3 Reference to Video HiRes (mo-akkakk)** is ComfyUI's **MiniMax H3 Reference to Video** with one extra setting. Use it in place of the native node, with the same inputs.
+- Tiles are sampled independently and blended afterwards, so very flat areas (sky, walls) can show slight differences between tiles. A wider `tile_overlap` helps, and `color_match` can help with tone steps.
+- Everything outside the plate (new content your prompt adds) is invented separately per tile and window, so keep the prompt consistent and the overlaps generous.
 
-| `ref_video_size` | What the model gets |
-|---|---|
-| `native` (default) | Exactly the native node: reference videos at a 768-short-edge canvas (about 1 MP), whatever your output size. |
-| `match` | Above ~1 MP: each reference video at your generation's pixel area (keeping its aspect), e.g. 1920x1088 at a 1920x1088 output instead of 1344x768. At 1 MP or below it equals `native`. A source smaller than that is never upscaled. |
+</details>
 
-- **Why:** at 2 MP and up, the native node makes the model follow a reference with less than half the output's pixels. With `match` it sees the full detail: in a first 1920x1080 test the result followed the input more closely everywhere in the frame (edge match 0.58 vs 0.50), about 9% sharper, with no offset.
-- **Cost:** more reference tokens in every step of every window, so it is slower and uses more memory. Worth it when you follow a reference video closely at 2 MP and up; without tiles especially (with tiles, the V2V node's `plate` input already gives each tile full detail).
-- **Only the model's reference changes.** The text encoder (Qwen) sees the video exactly as in the native node, so prompts behave the same. Reference images are untouched: with `ref_image_size` = `match` they already reach the model at your generation size.
-- Each reference video is encoded once, directly at the larger size. The console shows *"reference video 1 given to the model at 1920x1088"* when it is active. Needs `vae` (without it, it behaves like the native node).
-- It runs the native node underneath, so ComfyUI's own updates to Reference to Video reach it automatically.
-- H3's reference pipeline normally uses ~1 MP reference videos, so larger ones are new ground: compare `native` and `match` on your shots.
+</details>
 
-## Extend Video node
-
-**Minimax H3 Extend Video (prefix) (mo-akkakk)** extends an existing clip — after it, before it, or on both sides. The clip (and its audio) is encoded into the latent as **frozen frames**: the noise mask is 0 there, so the sampler keeps them exactly as they are, and the rest of the video is generated around them, picture and sound. (A guide is different: guide frames are only shown to the model, and the frames at that spot are still generated.)
-
-### Wiring
-
-```
-MiniMax H3 Image to Video (no first_frame) --latent--> Minimax H3 Extend Video --latent--> KSampler / SamplerCustomAdvanced
-Load Video --frames--> video,   --audio--> audio  (+ vae, audio_vae)
-```
-
-- **Length:** set it on Image to Video (or Reference to Video) to the clip plus the extension, e.g. a 5 s clip + 10 s more = 365 frames. Leave Image to Video's first_frame empty.
-- **`position` — where the clip goes:**
-
-| position | Clip | Result |
-|---|---|---|
-| `start (extend after)` (default) | at the start | the rest is generated **after** the clip |
-| `end (extend before)` | at the end | the rest is generated **before** it: a lead-in that arrives at your clip |
-| `custom` | starts at `frame_idx` | new frames **before and after** it |
-
-- **`frame_idx`** (shown with `custom` only): the frame where the clip starts. Clips start on H3's 17-frame blocks, so it steps 0, 17, 34, 51… (a value typed in between is rounded to the nearest one). If the clip would run past the end, the node stops and tells you the latest start that fits.
-- **Lengths vs starts:** lengths are 17k+5 (5, 22, 39, 56…), starts are 17k (0, 17, 34…) — a clip is whole 17-frame blocks plus 5 frames. Image to Video already rounds the total length to 17k+5, so with a 17k+5 clip, `start` and `end` always fit exactly: e.g. a 56-frame clip in a 192-frame video at `end` is frames 136–191.
-- **Frames used:** the model freezes whole latent frames (each one is 4 video frames, made from 17-frame blocks), so a clip is trimmed to the longest length that fills them: **17k** (whole blocks: 17, 34, 51…) or **17k+5** (5, 22, 39, 56…). A clip at the `end` must be 17k+5, as the video itself is. So a 100-frame clip freezes 90, a 50-frame clip 39, a 36-frame clip 34. The side that meets the generated part — the seam — is always kept and the far side is dropped: at `start` the clip keeps its **end** (drops its first frames), at `end` or `custom` it keeps its **start** (drops its last frames). Nothing of yours is replaced by generated frames: in the edit, put the dropped frames back from your original (the console says which). Tip: cut the clip to one of those lengths and nothing is trimmed. The clip is resized to the latent's size if needed.
-- **Outputs:** `frozen_frames` (the clip's length) and `clip_start` (the frame where it starts). Your clip covers `clip_start` to `clip_start + frozen_frames - 1`; everything else is generated. With several clips, these are for the first one; the console lists every clip.
-- **Several clips:** connect another clip to `video_2` and a `video_3` slot appears, and so on (up to 9 clips). Each has its own `position_N` (start, end or custom) and `frame_idx_N` (shown with custom), and its sound goes in `audio_N`. All clips are frozen at their places and everything between them is generated — e.g. clip 1 at the start, `video_2` at the end and the model makes the bridge between them. Clips must not overlap (the node says which ones do); a gap of under 17 frames between two clips gets a warning, as the model has very little room to join them. `clip_latent` is for the first clip only.
-- **Audio:** connect the clip's audio and the audio_vae to keep its sound at the same position; without it, audio is generated for the whole video.
-- **`clip_latent` (optional, instead of `video`):** the clip as an H3 latent — e.g. a video you generated, saved with Save Latent and loaded with Load Latent. It is used as it is, with its audio, so it is not decoded and encoded again: the frozen part is exactly what H3 made. It must be the same size as the video you generate (a latent cannot be resized). A longer latent is cut in whole 17-frame blocks, keeping the seam side.
-- **With Long Generation:** works, with the clip at the `start`: window 1 starts from the clip, and timeline lines that lie mostly inside the clip are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip). A line that starts a little before the clip ends is moved to its end. Later windows only see the previous window's frames, not your clip, so they can drift from it; for a single extension, a plain sampler run is the safer choice.
-
-**Use your original footage for the clip part.** The frozen frames go through the VAE once (encoded, then decoded with the rest), so they come back very slightly softer than your original — like re-saving a JPEG. In the edit, use your original clip from `clip_start` for `frozen_frames` frames and the generated video around it: the cuts line up in timing and motion.
-
-## Video Regenerate/Extend node
-
-**Minimax H3 Video Regenerate/Extend (mo-akkakk)** regenerates parts of your videos, or makes them longer, and keeps the rest. It freezes footage the same way as Extend Video, but you lay it out on a timeline instead of typing frame numbers.
-
-```
-MiniMax H3 Image to Video (or Reference to Video) --latent--> Minimax H3 Video Regenerate/Extend --latent--> KSampler / SamplerCustomAdvanced
-Load Video --frames--> video_1,   --audio--> audio_1   (+ vae, audio_vae)
-```
-
-1. Connect up to 9 videos (24 fps) and their sound, then click **Open timeline editor**. Only the nodes your videos come from run (such as Load Video); the `latent`, the models and the rest of the workflow do not. If something is already running, it waits for it. While the videos are the same, it opens again at once.
-2. Put the playhead where you want a cut and click **Split at playhead**. Select the part to redo and click **Regenerate this part**: it becomes an orange gap, which H3 fills with new picture and sound. Green parts are frozen.
-3. Every video has its own track, as in editing software, the highest number on top. Where clips on two tracks overlap, the higher track is used; the covered part of the lower one is dimmed. **Add whole, at the white line** puts a video on its track once more.
-4. Drag a clip to move it, or its edges to trim it. Click a gap to remove it. **First frame used** changes which footage a part shows without moving it, on any frame.
-5. **Save**, then run the workflow. Every edit is stored in the node as you make it, so it is still there when you open the editor again, and it is saved with the workflow. **Reset** puts the whole input videos back, each on its track, one after another (Undo brings your cuts back). **Cancel** goes back to the timeline as it was when you opened the editor.
-
-**Regenerate this part** takes the part out of every track. **Remove from this track** takes out only that clip, so a clip under it is used instead.
-
-Keys: Space plays, S splits, Delete removes the selected clip from its track, Ctrl+Z undoes, the arrow keys step one frame (17 with Shift).
-
-- **Snapping:** clips start on H3's 17-frame blocks and are 17k or 17k+5 frames long, so a cut goes to the nearest of those places. A clip that touches the next one is 17k; the last clip in the video is 17k+5.
-- **Length:** the timeline sets the length of the video, so the length on Image to Video does not matter. Leave its `last_frame` empty (it would be placed by that other length). A reference video in Reference to Video is still cut to that length.
-- **Total:** ComfyUI lists 124-362 frames (15 s) as H3's trained range; the editor tells you when the timeline is longer.
-- **Gaps under 17 frames** between two clips get a warning: the model has very little room to join them.
-- **Prompt:** describe the whole video, with the times of the timeline.
-- **With Long Generation:** the kept parts stay frozen in every window. Write the prompt as a timeline, with the times of the editor. Lines that lie mostly in the kept opening are left out; a line that starts there but lies mostly in the part to make starts where that part does, so the times need not match exactly. Without a timeline every window is told the whole prompt, so a spoken line is repeated. A gap that fits in one window joins best.
-- Frozen parts go through the VAE once and come back very slightly softer, as with Extend Video.
-
-## Long Generation node (text / image to video)
+<details>
+<summary><h2>Long Generation node (text / image to video)</h2></summary>
 
 **Minimax H3 Long Generation (mo-akkakk)** makes long videos from text, a first frame, or first and last frames — no reference video needed. Like the V2V node, it samples overlapping windows one after another, and each window continues from the previous window's finished frames, so the picture stays sharp and the character stays the same. What it adds is a **timeline**: each window is told only its own part of the story, so the story moves on instead of restarting every window.
 
-### Wiring
+<details>
+<summary><h3>Wiring</h3></summary>
 
 ```
 UNETLoader -> (shift / LoRA / low-VRAM patches) -> Minimax H3 Long Generation -> BasicGuider or KSampler
@@ -402,7 +368,10 @@ CLIPLoader ----------------------------------> (clip in ... clip out) -> MiniMax
 
 Route the CLIP through the node — that is how it rewrites each window's prompt. Set the length on Image to Video (e.g. 481 frames = 20 s at 24 fps).
 
-### Writing the prompt
+</details>
+
+<details>
+<summary><h3>Writing the prompt</h3></summary>
 
 A prompt has two parts:
 
@@ -440,7 +409,17 @@ One continuous shot, no cuts.
 ```
 A quick action written as a long line ("he opens the door" for 6 s) can happen twice: end its line when the action ends, and add a line for what comes after. A window with no line gets the scene alone and simply continues what the carried frames show. The console prints every window's prompt, so you can check what each one received.
 
-#### Timeline in the prompt box (no prompt_schedule)
+**Rules of thumb:**
+- **The scene says *where* everything is; the timeline says *when* things happen.** Put every place and object the story needs into the scene (the bakery, the door…). If an action needs something that is not in the shot yet, H3 tends to cut to it.
+- **Describe the character the same way throughout** — the scene does that for you, so keep identity details out of the timeline.
+- **Dialogue:** one short sentence per line, with a line after it for what he does while silent (`9s: he keeps walking silently`). A spoken line is given to one window only — the one that starts it — so keep each sentence shorter than a window's new frames (the window length minus the prefix: 85 frames = 3.5 s with the defaults), or use longer windows.
+- **One small action per line**, each continuing from the previous one. Give each action a few seconds. H3 sees the next action coming and may start it a little early — if it does, space the times further apart.
+- **Reference to Video works too:** put the tags in the scene (`<Picture 1> is the man, <Picture 2> is the bakery`), and use them in the timeline if you like. Pictures and reference audio are shown to every window. For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
+
+</details>
+
+<details>
+<summary><h3>Timeline in the prompt box (no prompt_schedule)</h3></summary>
 
 You do not need `prompt_schedule` at all. Leave it empty and write the whole prompt — scene and timeline — in the Reference to Video (or Image to Video / first-last) prompt box, with every timed line as a `[start-end]` range. The node finds those lines, splits them across the windows and re-times them exactly as it does a schedule (each window gets the scene plus its own lines):
 ```
@@ -456,7 +435,10 @@ A cinematic full-body shot of the man from <Picture 1> walking slowly toward the
 - If both are filled in, `prompt_schedule` wins and the timed lines in the prompt box are ignored.
 - **Cover the whole length.** End the last line at the end of the video (or set the length to where your timeline ends): a stretch with no line has no instruction, and with dialogue in the shot the model tends to fill it with mumbled speech.
 
-#### Automatic timing
+</details>
+
+<details>
+<summary><h3>Automatic timing</h3></summary>
 
 You can leave the times out. Write one action per line, under a `Timeline:` heading at the end of the prompt box, or in `prompt_schedule`:
 ```
@@ -474,14 +456,10 @@ the titan slowly kneels
 - It is an estimate: a quick action may get more time than it needs. Write the times yourself when they matter.
 - Not in the OLD node, which reads lines without times in `prompt_schedule` as one long action.
 
-**Rules of thumb:**
-- **The scene says *where* everything is; the timeline says *when* things happen.** Put every place and object the story needs into the scene (the bakery, the door…). If an action needs something that is not in the shot yet, H3 tends to cut to it.
-- **Describe the character the same way throughout** — the scene does that for you, so keep identity details out of the timeline.
-- **Dialogue:** one short sentence per line, with a line after it for what he does while silent (`9s: he keeps walking silently`). A spoken line is given to one window only — the one that starts it — so keep each sentence shorter than a window's new frames (the window length minus the prefix: 85 frames = 3.5 s with the defaults), or use longer windows.
-- **One small action per line**, each continuing from the previous one. Give each action a few seconds. H3 sees the next action coming and may start it a little early — if it does, space the times further apart.
-- **Reference to Video works too:** put the tags in the scene (`<Picture 1> is the man, <Picture 2> is the bakery`), and use them in the timeline if you like. Pictures and reference audio are shown to every window. For a soundtrack that must play in time across the video, add it with Add Guide (audio) at frame 0 instead of as reference audio.
+</details>
 
-#### Auto windows
+<details>
+<summary><h3>Auto windows</h3></summary>
 
 With **`window_mode`** on **Auto** (the default; `auto_windows` in the OLD node), the windows follow your timeline instead of a fixed length: each line gets a window of its own, as long as that line (plus the frames carried in). A short action gets a short window, and every action or sentence is made whole inside one window instead of being cut at a window join.
 - **`max_window_frames` is the longest window** (`window_frames` in the OLD node). A line longer than that is split into windows of that length plus a shorter one for the rest. Only the first of them is told the line; the others are told that the same shot goes on and nobody speaks. A window is also told the silent action in its carried frames, so it knows what is already in the shot. For a spoken line it is better not to split it: the console says which `max_window_frames` keeps it whole (if your VRAM allows it).
@@ -492,7 +470,10 @@ With **`window_mode`** on **Auto** (the default; `auto_windows` in the OLD node)
 - Works with `prompt_schedule` and with a timeline in the prompt box; with `hard_cuts`, inside each shot. The console lists the windows.
 - **With no timeline at all**, Auto makes windows of `max_window_frames`, like Manual.
 
-#### Several shots (hard_cuts)
+</details>
+
+<details>
+<summary><h3>Several shots (hard_cuts)</h3></summary>
 
 By default Long Generation makes **one continuous shot**: every window continues from the end of the previous one. Turning `continuous_shot` off only removes the "One continuous shot, no cuts." line from the prompts — the windows still carry on from each other, so a "cut" in the timeline tends to become the next character walking into the previous shot.
 
@@ -512,7 +493,10 @@ For a video made of several shots, turn on **`hard_cuts`** and start each new sh
 - **Say what each shot must not do.** H3 still decides the framing inside a shot. If it opens on a wide shot or adds a person in the foreground, write it out in that shot's line: "The shot opens directly on a tight close-up of … only, his face and shoulders fill the frame for the whole shot, nobody else in the frame." In the scene paragraph, "no other people are visible at any time, there is never a wide shot and the camera never cuts away from the person" helps.
 - **Each shot can come out differently.** With one prompt for the whole scene, a shot you don't like means re-running all of them. For full control of every shot, one generation per shot, cut together in an editor, is still the most predictable way.
 
-#### Memory
+</details>
+
+<details>
+<summary><h3>Memory</h3></summary>
 
 A window only sees its prompt, your reference pictures and the frames carried in from the window before. Anything the video invented earlier (a pair of glasses, what is on the table) is gone once it is out of the carried frames. A longer `carry_prefix_frames` is a slow way to keep it: those frames are part of every window, so there are more and longer windows. Memory gives a later window just what it needs.
 
@@ -531,7 +515,10 @@ A window only sees its prompt, your reference pictures and the frames carried in
 
 Both are made for **Reference to Video** (the ref2va model). The console lists what each window remembers.
 
-#### Look lock
+</details>
+
+<details>
+<summary><h3>Look lock</h3></summary>
 
 Every window continues from frames the model made itself, so a small shift in colour or brightness is handed on and grows from window to window. **`look_lock`** measures that shift after each window, against the first window of the shot (the only one made before any drift), and takes it off before the next window starts.
 - **Best for one long shot with about the same framing**, from the third or fourth window on. It has nothing to do in a video with one window.
@@ -540,7 +527,10 @@ Every window continues from frames the model made itself, so a small shift in co
 - **Turn it off for a slow change of light you want**, such as a sunset: it cannot tell that from drift.
 - It corrects colour and brightness only, not sharpness, faces or sound. `keystone` works on the same drift from the other side (it changes what the model looks at), and the two can be used together. Works with both `carry_mode`s.
 
-### Settings
+</details>
+
+<details>
+<summary><h3>Settings</h3></summary>
 
 The **Long Generation OLD** node has the same settings in its old order, with an `auto_windows` switch in place of `window_mode`.
 
@@ -569,26 +559,132 @@ The **Long Generation OLD** node has the same settings in its old order, with an
 
 There are no tiles in this node: without a reference video, tiles would each draw the whole scene. For a high-resolution result, generate at about 1 MP here, then upscale and refine it with the V2V node, using your generated video as the plate.
 
-### Limits
+</details>
+
+<details>
+<summary><h3>Limits</h3></summary>
 
 - When the action changes a lot, or needs a place that is not in the shot yet, H3 may still cut to a new camera angle. Describing every place in the scene and keeping actions small and continuous helps most.
 - At each window join, motion can hesitate for a frame or two where the new window takes over. With `prefix`, if the motion changes character right after the frozen frames, try a longer `carry_prefix_frames` (39 → 56).
 - ComfyUI's native **MiniMax H3 Context Windows** node is an alternative: it blends all windows at every step, which avoids hand-off moments but in our side-by-side test gave a noticeably softer picture and a character whose look slowly changed.
 
-## How it works
+</details>
 
-The node registers an `OUTER_SAMPLE` wrapper on the model, so it works with any guider and sampler. For each window:
+</details>
 
-1. It slices the noise and latent to the window, and the audio to the matching span on H3's 40 Hz audio grid.
-2. It re-times the native conditioning to the window: reference-video latents are sliced, guide frames are moved to window time (a guide clip crossing the window edge keeps its 17-frame chunks inside the window).
-3. It continues from the previous window: with `prefix`, the previous window's last frames (and audio) are written into the start of this window's latent with a denoise mask of 0, so H3 treats them as clean, finished frames and keeps them; with `carry_frames`, they are appended as a guide clip and the window regenerates its overlap.
-4. It swaps in the per-window prompt encoding.
-5. With tiles, it runs each tile on its own crop of everything above — noise, latent, plate, guides and prompt — and feather-blends the tiles.
-6. It writes the window into the output (with `carry_frames`, the regenerated overlap is crossfaded; with `prefix`, the frozen frames are already identical).
+<details>
+<summary><h2>Video Regenerate/Extend node</h2></summary>
 
-Windows start on H3's 17-frame VAE-clip boundaries, so every window and every carried overlap is a valid H3 length.
+**Minimax H3 Video Regenerate/Extend (mo-akkakk)** regenerates parts of your videos, or makes them longer, and keeps the rest. It freezes footage the same way as Extend Video, but you lay it out on a timeline instead of typing frame numbers.
 
-## Tests
+```
+MiniMax H3 Image to Video (or Reference to Video) --latent--> Minimax H3 Video Regenerate/Extend --latent--> KSampler / SamplerCustomAdvanced
+Load Video --frames--> video_1,   --audio--> audio_1   (+ vae, audio_vae)
+```
+
+1. Connect up to 9 videos (24 fps) and their sound, then click **Open timeline editor**. Only the nodes your videos come from run (such as Load Video); the `latent`, the models and the rest of the workflow do not. If something is already running, it waits for it. While the videos are the same, it opens again at once.
+2. Put the playhead where you want a cut and click **Split at playhead**. Select the part to redo and click **Regenerate this part**: it becomes an orange gap, which H3 fills with new picture and sound. Green parts are frozen.
+3. Every video has its own track, as in editing software, the highest number on top. Where clips on two tracks overlap, the higher track is used; the covered part of the lower one is dimmed. **Add whole, at the white line** puts a video on its track once more.
+4. Drag a clip to move it, or its edges to trim it. Click a gap to remove it. **First frame used** changes which footage a part shows without moving it, on any frame.
+5. **Save**, then run the workflow. Every edit is stored in the node as you make it, so it is still there when you open the editor again, and it is saved with the workflow. **Reset** puts the whole input videos back, each on its track, one after another (Undo brings your cuts back). **Cancel** goes back to the timeline as it was when you opened the editor.
+
+**Regenerate this part** takes the part out of every track. **Remove from this track** takes out only that clip, so a clip under it is used instead.
+
+Keys: Space plays, S splits, Delete removes the selected clip from its track, Ctrl+Z undoes, the arrow keys step one frame (17 with Shift).
+
+- **Snapping:** clips start on H3's 17-frame blocks and are 17k or 17k+5 frames long, so a cut goes to the nearest of those places. A clip that touches the next one is 17k; the last clip in the video is 17k+5.
+- **Length:** the timeline sets the length of the video, so the length on Image to Video does not matter. Leave its `last_frame` empty (it would be placed by that other length). A reference video in Reference to Video is still cut to that length.
+- **Total:** ComfyUI lists 124-362 frames (15 s) as H3's trained range; the editor tells you when the timeline is longer.
+- **Gaps under 17 frames** between two clips get a warning: the model has very little room to join them.
+- **Prompt:** describe the whole video, with the times of the timeline.
+- **With Long Generation:** the kept parts stay frozen in every window. Write the prompt as a timeline, with the times of the editor. Lines that lie mostly in the kept opening are left out; a line that starts there but lies mostly in the part to make starts where that part does, so the times need not match exactly. Without a timeline every window is told the whole prompt, so a spoken line is repeated. A gap that fits in one window joins best.
+- Frozen parts go through the VAE once and come back very slightly softer, as with Extend Video.
+
+</details>
+
+<details>
+<summary><h2>Extend Video node</h2></summary>
+
+**Minimax H3 Extend Video (prefix) (mo-akkakk)** extends an existing clip — after it, before it, or on both sides. The clip (and its audio) is encoded into the latent as **frozen frames**: the noise mask is 0 there, so the sampler keeps them exactly as they are, and the rest of the video is generated around them, picture and sound. (A guide is different: guide frames are only shown to the model, and the frames at that spot are still generated.)
+
+### Wiring
+
+```
+MiniMax H3 Image to Video (no first_frame) --latent--> Minimax H3 Extend Video --latent--> KSampler / SamplerCustomAdvanced
+Load Video --frames--> video,   --audio--> audio  (+ vae, audio_vae)
+```
+
+- **Length:** set it on Image to Video (or Reference to Video) to the clip plus the extension, e.g. a 5 s clip + 10 s more = 365 frames. Leave Image to Video's first_frame empty.
+- **`position` — where the clip goes:**
+
+| position | Clip | Result |
+|---|---|---|
+| `start (extend after)` (default) | at the start | the rest is generated **after** the clip |
+| `end (extend before)` | at the end | the rest is generated **before** it: a lead-in that arrives at your clip |
+| `custom` | starts at `frame_idx` | new frames **before and after** it |
+
+- **`frame_idx`** (shown with `custom` only): the frame where the clip starts. Clips start on H3's 17-frame blocks, so it steps 0, 17, 34, 51… (a value typed in between is rounded to the nearest one). If the clip would run past the end, the node stops and tells you the latest start that fits.
+- **Lengths vs starts:** lengths are 17k+5 (5, 22, 39, 56…), starts are 17k (0, 17, 34…) — a clip is whole 17-frame blocks plus 5 frames. Image to Video already rounds the total length to 17k+5, so with a 17k+5 clip, `start` and `end` always fit exactly: e.g. a 56-frame clip in a 192-frame video at `end` is frames 136–191.
+- **Frames used:** the model freezes whole latent frames (each one is 4 video frames, made from 17-frame blocks), so a clip is trimmed to the longest length that fills them: **17k** (whole blocks: 17, 34, 51…) or **17k+5** (5, 22, 39, 56…). A clip at the `end` must be 17k+5, as the video itself is. So a 100-frame clip freezes 90, a 50-frame clip 39, a 36-frame clip 34. The side that meets the generated part — the seam — is always kept and the far side is dropped: at `start` the clip keeps its **end** (drops its first frames), at `end` or `custom` it keeps its **start** (drops its last frames). Nothing of yours is replaced by generated frames: in the edit, put the dropped frames back from your original (the console says which). Tip: cut the clip to one of those lengths and nothing is trimmed. The clip is resized to the latent's size if needed.
+- **Outputs:** `frozen_frames` (the clip's length) and `clip_start` (the frame where it starts). Your clip covers `clip_start` to `clip_start + frozen_frames - 1`; everything else is generated. With several clips, these are for the first one; the console lists every clip.
+- **Several clips:** connect another clip to `video_2` and a `video_3` slot appears, and so on (up to 9 clips). Each has its own `position_N` (start, end or custom) and `frame_idx_N` (shown with custom), and its sound goes in `audio_N`. All clips are frozen at their places and everything between them is generated — e.g. clip 1 at the start, `video_2` at the end and the model makes the bridge between them. Clips must not overlap (the node says which ones do); a gap of under 17 frames between two clips gets a warning, as the model has very little room to join them. `clip_latent` is for the first clip only.
+- **Audio:** connect the clip's audio and the audio_vae to keep its sound at the same position; without it, audio is generated for the whole video.
+- **`clip_latent` (optional, instead of `video`):** the clip as an H3 latent — e.g. a video you generated, saved with Save Latent and loaded with Load Latent. It is used as it is, with its audio, so it is not decoded and encoded again: the frozen part is exactly what H3 made. It must be the same size as the video you generate (a latent cannot be resized). A longer latent is cut in whole 17-frame blocks, keeping the seam side.
+- **With Long Generation:** works, with the clip at the `start`: window 1 starts from the clip, and timeline lines that lie mostly inside the clip are left out — so write the timeline for the extension (e.g. from `5s:` for a 5 s clip). A line that starts a little before the clip ends is moved to its end. Later windows only see the previous window's frames, not your clip, so they can drift from it; for a single extension, a plain sampler run is the safer choice.
+
+**Use your original footage for the clip part.** The frozen frames go through the VAE once (encoded, then decoded with the rest), so they come back very slightly softer than your original — like re-saving a JPEG. In the edit, use your original clip from `clip_start` for `frozen_frames` frames and the generated video around it: the cuts line up in timing and motion.
+
+</details>
+
+<details>
+<summary><h2>Reference to Video HiRes node</h2></summary>
+
+**Minimax H3 Reference to Video HiRes (mo-akkakk)** is ComfyUI's **MiniMax H3 Reference to Video** with one extra setting. Use it in place of the native node, with the same inputs.
+
+| `ref_video_size` | What the model gets |
+|---|---|
+| `native` (default) | Exactly the native node: reference videos at a 768-short-edge canvas (about 1 MP), whatever your output size. |
+| `match` | Above ~1 MP: each reference video at your generation's pixel area (keeping its aspect), e.g. 1920x1088 at a 1920x1088 output instead of 1344x768. At 1 MP or below it equals `native`. A source smaller than that is never upscaled. |
+
+- **Why:** at 2 MP and up, the native node makes the model follow a reference with less than half the output's pixels. With `match` it sees the full detail: in a first 1920x1080 test the result followed the input more closely everywhere in the frame (edge match 0.58 vs 0.50), about 9% sharper, with no offset.
+- **Cost:** more reference tokens in every step of every window, so it is slower and uses more memory. Worth it when you follow a reference video closely at 2 MP and up; without tiles especially (with tiles, the V2V node's `plate` input already gives each tile full detail).
+- **Only the model's reference changes.** The text encoder (Qwen) sees the video exactly as in the native node, so prompts behave the same. Reference images are untouched: with `ref_image_size` = `match` they already reach the model at your generation size.
+- Each reference video is encoded once, directly at the larger size. The console shows *"reference video 1 given to the model at 1920x1088"* when it is active. Needs `vae` (without it, it behaves like the native node).
+- It runs the native node underneath, so ComfyUI's own updates to Reference to Video reach it automatically.
+- H3's reference pipeline normally uses ~1 MP reference videos, so larger ones are new ground: compare `native` and `match` on your shots.
+
+</details>
+
+<details>
+<summary><h2>Multi Guide node</h2></summary>
+
+**Minimax H3 Multi Guide (mo-akkakk)** does what ComfyUI's **Add Guide for MiniMax H3** does, for many guides in one node.
+
+- Wire `positive`, `latent`, `vae` and `audio_vae` like Add Guide (positive and latent from Reference to Video or Image to Video), and its `positive` output on to the sampler (or the next node). `vae` is needed for image guides, `audio_vae` for audio guides.
+- Connect an image to `guide_0`: a `guide_1` slot appears, and so on (up to 16). Each connected guide shows its own `frame_idx`.
+- `frame_idx` = the frame to anchor that guide at. Negative counts from the end: `-1` = the last frame.
+- A guide can also be a clip (an image batch): it is anchored as a clip of 5, 22, 39... (17k+5) frames starting at `frame_idx`, cropped down to that length, exactly like Add Guide. That is how a whole source video can be one guide, with edited single frames as further guides.
+- Each guide is anchored exactly as the native Add Guide would anchor it, in slot order, so the result is the same as chaining one Add Guide per image. An error names the guide slot it is about.
+- If you disconnect a guide or an audio in the middle, the ones below move up one slot and their frame indexes move with them.
+- **Audio guides:** connect a soundtrack to `audio_0` and an `audio_1` slot appears, each with its own `audio_frame_idx` (where that audio starts; cropped to the video's remaining duration, like Add Guide). An audio at the same frame as an image guide joins it as one guide, exactly like Add Guide with both an image and an audio connected; an audio at any other frame is an audio-only guide.
+- Works with the V2V and Long Generation nodes: each window gets the guides that fall inside it.
+
+### until_step: release a guide after N steps
+
+Each connected guide also shows an `until_step` (and each audio an `audio_until_step`): for how many sampling steps the guide is used.
+
+- **-1** (default): every step, exactly like Add Guide.
+- **0**: no step: the guide is switched off. Handy to test a run without it, without unplugging the image and losing its slot and `frame_idx`. No model connection needed.
+- **N**: the guide is used for the first N sampling steps only, then left out. The early steps decide the composition (pose, layout, framing); the later steps decide the details (texture, lighting, grain). So the guide sets the frame up and the details are free to blend with the rest of the shot. Count it in your own steps: with an 8-step LoRA, `until_step` 3 holds the guide for steps 1–3; with a 20-step run you would pick a higher number for the same effect.
+- An image and an audio at the same frame are one guide, but each keeps its own `until_step`: for example the picture can be released after step 3 while its sound stays for the whole run.
+- **N needs the model routed through this node** (`model` in → `model` out, on to the sampler or the next model node). The order does not matter: before or after the V2V / Long Generation node gives the same result. If a guide has an `until_step` and the model is not connected, the node stops with a clear message instead of ignoring it.
+- With windows, every window runs its own full schedule, so `until_step` counts within each window. With tiles (including `sync`), every tile follows the same rule.
+- Only guides from this node are released. A V2V window carry is never released.
+
+</details>
+
+<details>
+<summary><h2>Tests</h2></summary>
 
 ```
 python custom_nodes/ComfyUI-MiniMaxH3-TemporalWindow-SpatialTiles/tests/test_windows.py
@@ -606,15 +702,18 @@ Run this from the ComfyUI root. The tests run ComfyUI's real H3 conditioning, mo
 - with `tile_carry` = `sync`, a window is one sampling run over the whole frame: every model call is split into the tiles (each with its own crop of the references, frame guides and prompt) and the tiles' predictions are feather-blended after every step, so they converge on one picture; with `own_tile`/`blended` each tile is sampled on its own and continues from its own (or the blended) frames; the soundtrack comes from the first tile (or the input);
 - Long Generation: the timeline is parsed and re-timed per window, each window's prompt is the scene plus the silent actions that run through it and the spoken lines that start in it, and first/last images go only to their own window.
 
-## Limits
+</details>
 
-- Tiles are sampled independently and blended afterwards, so very flat areas (sky, walls) can show slight differences between tiles. A wider `tile_overlap` helps, and `color_match` can help with tone steps.
-- Everything outside the plate (new content your prompt adds) is invented separately per tile and window, so keep the prompt consistent and the overlaps generous.
-
-## Credits
+<details>
+<summary><h2>Credits</h2></summary>
 
 The guide resize and the colour match are adapted from ideas in [LBH-123-AI's MMH3 Split Upscale](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler) (MIT). Cropping guide clips at 17-frame chunks follows the native MiniMaxH3ContextWindows support in ComfyUI.
 
-## License
+</details>
+
+<details>
+<summary><h2>License</h2></summary>
 
 MIT, © 2026 Mohamed ([mo-akkakk](https://registry.comfy.org/publishers/mo-akkakk)).
+
+</details>
