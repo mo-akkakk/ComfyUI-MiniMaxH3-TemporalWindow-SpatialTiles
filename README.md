@@ -23,6 +23,9 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 
 ## What's new
 
+**1.16.1**
+- Example workflows: in the two De-Smear workflows, the De-Smear and De-Rope passes now take the model from before the Long Generation node, with the LoRAs. Before, they went through Long Generation too. In your own copy, connect the LoRAs before Long Generation, and connect the guiders and schedules of those two groups to the last LoRA. The node itself is the same as in 1.16.0.
+
 **1.16.0**
 - **New Long Generation node**, with its settings in a clearer order. `window_mode` replaces the `auto_windows` switch: **Auto** (the default) makes one window per timeline line and shows only `max_window_frames`; **Manual** makes windows of a fixed length and shows `window_frames`, `short_final_window` and `min_final_window_frames`.
 - New node: **automatic timing**. Write one action per line without times, under `Timeline:` in the prompt box or in `prompt_schedule`, and the node divides the video's length between them. See [Automatic timing](#automatic-timing).
@@ -39,14 +42,14 @@ The pack also has **Minimax H3 Reference to Video HiRes** (the native Reference 
 - Long Generation after kept footage (Video Regenerate/Extend, Extend Video): a timeline line that starts before the kept part ends, but lies mostly in the part to make, is no longer left out. It now starts where the kept part ends, so the times need not match exactly (`[3.4s-7s]` when the kept part ends at 3.54 s). Lines that lie mostly in the kept part are still left out, so nothing is said twice.
 - `auto_windows` after kept footage (Video Regenerate/Extend, Extend Video): a line written right where the kept part ends (`3.5s` when it ends at 3.54 s) and too long for one window still left its second window without a line, so H3 could cut to something else there. That window is now told that the same shot goes on.
 
+<details>
+<summary><b>Read more: older versions</b></summary>
+
 **1.15.0**
 - New node: **Minimax H3 Video Regenerate/Extend** — cut your videos on a timeline and regenerate only the parts you choose. See [Video Regenerate/Extend node](#video-regenerateextend-node).
 - Long Generation: new **`look_lock`** — against the slow drift of colour and brightness over many windows. Each finished window is compared with the first window of its shot, and its shift in colour and light is taken off before the next window carries on from it. Made for one long shot. Off by default, and no extra time or VRAM to speak of. See [Look lock](#look-lock).
 - `auto_windows`: a line too long for one window was cut in two, and the second window was told nothing at all, so H3 filled it with something of its own (extra speech, other people, another shot). It is now told that the same shot goes on, without speech. For a spoken line, the console also says which `window_frames` keeps it whole.
 - Long Generation: new **`keystone_strength`** for `keystone`. `normal` (default) is the keystone as it was; `strong` shows each later window the opening of window 1 in place of all its carried frames except the last 8.
-
-<details>
-<summary><b>Read more: older versions</b></summary>
 
 **1.14.0**
 - Long Generation: new **`memory_frames`** — later windows are given stills from earlier in the video as reference pictures, so they remember people, clothes and places that are no longer in the carried frames. Connect the video VAE to the node's new `vae` input so the text encoder sees the stills too. Off by default. See [Memory](#memory).
