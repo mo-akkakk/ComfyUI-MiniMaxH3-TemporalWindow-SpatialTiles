@@ -4,6 +4,21 @@
 
 by Mohamed ([mo-akkakk](https://registry.comfy.org/publishers/mo-akkakk))
 
+🎬 **Examples and more workflows: [civitai.com/user/mo_akkakk](https://civitai.com/user/mo_akkakk)**
+
+## ✍️ New: let Claude, ChatGPT or any other AI write your Long Generation prompts
+
+> [!TIP]
+> **[Get the prompting skill: SKILL.md](skills/h3-long-generation-prompting/SKILL.md)**
+>
+> One file that teaches an AI assistant how the Long Generation node reads a prompt. Give it your idea and it writes the full prompt, with the timeline and the settings to use: one long take, silent, dialogue, first / last frame, reference pictures, previs, several shots, or extending a video.
+
+- **In any chat** (Claude, ChatGPT, Gemini, a local model): open the file above, click **Download raw file**, attach it to your chat and write: *"Follow this skill. I want a 14 second shot of..."* Say which pictures or videos you connect, and what each one shows.
+- **As an installed skill** (Claude, Claude Code, Codex and other tools that support skills): add the folder `skills/h3-long-generation-prompting`, or run
+  ```
+  npx skills add https://github.com/mo-akkakk/ComfyUI-MiniMaxH3-TemporalWindow-SpatialTiles --skill h3-long-generation-prompting
+  ```
+
 [![MiniMax H3 Temporal Windows & Spatial Tiles Custom node Explained + latest update 1.6.1](https://img.youtube.com/vi/eMlx5tz02q8/hqdefault.jpg)](https://www.youtube.com/watch?v=eMlx5tz02q8)
 
 ▶ [MiniMax H3 Temporal Windows & Spatial Tiles Custom node Explained + latest update 1.6.1](https://www.youtube.com/watch?v=eMlx5tz02q8)
@@ -39,6 +54,9 @@ Nothing inside the model is patched: every window and tile is an ordinary native
 
 <details>
 <summary><h2>What's new</h2></summary>
+
+**1.16.3**
+- New **prompting skill** for the Long Generation node: a file you give to Claude, ChatGPT or another AI assistant, so that it can write your prompts and settings. See [SKILL.md](skills/h3-long-generation-prompting/SKILL.md). The nodes are unchanged.
 
 **1.16.2**
 - **Long Generation, Long Generation OLD and V2V skip windows that are completely frozen** (Extend Video, Video Regenerate/Extend), so extending a clip is faster. Example: a 15 s video whose first 10.6 s are kept makes 1 window instead of 5. The V2V OLD node is unchanged.
@@ -366,6 +384,8 @@ Route the CLIP through the node — that is how it rewrites each window's prompt
 Put LoRAs before the node, and load each one only once in the whole chain.
 
 ### Writing the prompt
+
+**Want an AI to write it for you?** Give the [prompting skill](skills/h3-long-generation-prompting/SKILL.md) to Claude, ChatGPT or another assistant.
 
 A prompt has two parts:
 
